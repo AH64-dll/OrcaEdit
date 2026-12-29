@@ -67,12 +67,7 @@ def source_proxy_gpu_enabled() -> bool:
 
 
 def _probe_nvenc() -> bool:
-    """True if ffmpeg can encode one frame with ``h264_nvenc`` (probed once).
-
-    Mirrors ``encoder._probe_encoder``: a real 256x256 lavfi frame with the
-    exact flag spellings the proxy command uses, so the probe result matches
-    what the real encode will do.
-    """
+    """True if ffmpeg can encode one frame with ``h264_nvenc`` (probed & cached)."""
     global _NVENC_PROBE_OK
     if _NVENC_PROBE_OK is not None:
         return _NVENC_PROBE_OK
@@ -83,6 +78,13 @@ def _probe_nvenc() -> bool:
     if ffmpeg is None:
         _NVENC_PROBE_OK = False
         return False
+    from open_edit.render.hw_accel import get_cached_probe, set_cached_probe
+
+    cache_key = "source_proxy_nvenc"
+    cached = get_cached_probe(ffmpeg, cache_key)
+    if isinstance(cached, bool):
+        _NVENC_PROBE_OK = cached
+        return cached
     command = [
         ffmpeg, "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.04",
@@ -91,11 +93,15 @@ def _probe_nvenc() -> bool:
         "-profile:v", "high", "-f", "null", "-",
     ]
     try:
-        proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        kwargs: dict = {"capture_output": True, "text": True, "timeout": 15}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(command, **kwargs)
     except (OSError, subprocess.TimeoutExpired):
         _NVENC_PROBE_OK = False
         return False
     _NVENC_PROBE_OK = proc.returncode == 0
+    set_cached_probe(ffmpeg, cache_key, _NVENC_PROBE_OK)
     return _NVENC_PROBE_OK
 
 
@@ -280,46 +286,72 @@ def generate_asset_proxy(
             temp_output = Path(handle.name)
 
         vcodec, codec_flags = _resolve_encoder(profile)
-        command = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(source_path),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            f"scale=w='if(gt(ih,{profile.height}),-2,iw)':"
-            f"h='min(ih,{profile.height})'",
-            "-c:v",
-            vcodec,
-            *codec_flags,
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            profile.acodec,
-            "-b:a",
-            profile.audio_bitrate,
-            "-movflags",
-            "+faststart",
-            str(temp_output),
-        ]
-        if vcodec != profile.vcodec:
-            log.info(
-                "source proxy %s: using GPU encoder %s (profile %s)",
-                asset_hash[:12], vcodec, profile.name,
-            )
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
+        run_kwargs: dict = {
+            "capture_output": True,
+            "text": True,
+            "check": False,
+            "timeout": timeout,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        completed = None
+        if vcodec == "h264_nvenc":
+            from open_edit.render.hw_accel import resolve_gpu_ffmpeg
+
+            ff_gpu, caps = resolve_gpu_ffmpeg()
+            if ff_gpu and caps.get("cuda_decode") and caps.get("scale_cuda"):
+                gpu_cmd = [
+                    ff_gpu, "-y", "-hide_banner", "-loglevel", "error",
+                    "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                    "-i", str(source_path),
+                    "-map", "0:v:0", "-map", "0:a?",
+                    "-vf", f"scale_cuda=-2:{profile.height}",
+                    "-c:v", vcodec, *codec_flags,
+                    "-c:a", profile.acodec, "-aac_coder", "fast",
+                    "-b:a", profile.audio_bitrate,
+                    "-movflags", "+faststart",
+                    str(temp_output),
+                ]
+                completed = subprocess.run(gpu_cmd, **run_kwargs)
+                if completed.returncode != 0 or not temp_output.is_file() or temp_output.stat().st_size == 0:
+                    completed = None
+
+        if completed is None:
+            command = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-vf",
+                f"scale=w='if(gt(ih,{profile.height}),-2,iw)':"
+                f"h='min(ih,{profile.height})'",
+                "-c:v",
+                vcodec,
+                *codec_flags,
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                profile.acodec,
+                "-b:a",
+                profile.audio_bitrate,
+                "-movflags",
+                "+faststart",
+                str(temp_output),
+            ]
+            if vcodec != profile.vcodec:
+                log.info(
+                    "source proxy %s: using GPU encoder %s (profile %s)",
+                    asset_hash[:12], vcodec, profile.name,
+                )
+            completed = subprocess.run(command, **run_kwargs)
         if completed.returncode != 0:
             detail = _text(completed.stderr) or _text(completed.stdout)
             error = f"ffmpeg failed with exit code {completed.returncode}"

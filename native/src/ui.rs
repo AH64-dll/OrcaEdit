@@ -328,7 +328,9 @@ fn stage(s: &Editor) -> El {
         .clip_rounded(8.)
         .center()
         .gap(10.);
-    if let Some(player) = &s.player {
+    if let Some(live)=&s.monitor {
+        screen=screen.native_surface(&live.surface,SurfaceFit::Fit).on_press(|s:&mut Editor|s.toggle());
+    } else if let Some(player) = &s.player {
         screen = screen
             .video(player, SurfaceFit::Fit)
             .on_press(|s: &mut Editor| s.toggle());
@@ -336,7 +338,7 @@ fn stage(s: &Editor) -> El {
         let msg = if !s.rendering.is_empty() {
             "Rendering…"
         } else if s.duration() > 0. {
-            "Play to render this revision"
+            "Play the current timeline"
         } else if list(&s.project["assets"]).is_empty() {
             "Import media to begin"
         } else {
@@ -348,7 +350,7 @@ fn stage(s: &Editor) -> El {
         if s.duration() > 0. && s.rendering.is_empty() {
             screen = screen.child(btn(
                 "make-preview",
-                "Render preview",
+                "Preview",
                 Some(&PLAY),
                 true,
                 true,
@@ -570,7 +572,8 @@ fn guidance(s: &Editor) -> El {
 }
 fn export(s: &Editor) -> El {
     col().gap(14.).child(title("Export video")).child(property("Container","MP4"))
-        .child(property("Video","H.264  ·  CPU")).child(property("Audio","AAC  ·  48 kHz"))
+        .child(property("Video","H.264")).child(property("Audio","AAC  ·  48 kHz"))
+        .child(btn("encoder",if s.cpu_only {"Encoder  ·  CPU"} else {"Encoder  ·  Auto (GPU first)"},None,true,true,|s,_|s.cpu_only=!s.cpu_only))
         .child(property("Duration",time(s.duration())))
         .child(eyebrow("QUALITY"))
         .child(row().gap(6.).child(btn("standard","Standard",None,!s.high_quality,true,|s,_|s.high_quality=false).grow(1.))

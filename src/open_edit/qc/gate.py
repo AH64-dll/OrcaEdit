@@ -278,6 +278,7 @@ def run_qc_gate(
         ))
 
     complete = True
+    thumb_future = None
     if resolved_policy.mode == "light":
         # A cold proxy still gets the cheap structural checks above. The
         # decode-heavy detectors and frame extraction are intentionally absent.
@@ -285,13 +286,33 @@ def run_qc_gate(
             checks.append(_policy_skipped_check(name, resolved_policy))
         complete = False
     else:
-        # 6. black_frames
+        # Run decode-heavy detectors and thumbnail extraction in parallel to
+        # cut full-QC wall time by ~3x for agent renders.
+        from concurrent.futures import ThreadPoolExecutor
+
         black_timeout = _bounded_timeout(
             resolved_policy.blackdetect_timeout(duration_sec),
             resolved_policy,
             qc_t0,
         )
-        bf_result = list_black_frames(video_path, timeout_s=black_timeout)
+        frozen_timeout = _remaining_budget(resolved_policy, qc_t0)
+        silence_timeout = _remaining_budget(resolved_policy, qc_t0)
+        thumb_path = Path(output_thumb_dir) / f"{Path(video_path).stem}_thumb.jpg"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_black = pool.submit(list_black_frames, video_path, timeout_s=black_timeout)
+            f_frozen = pool.submit(
+                list_frozen_frames, video_path,
+                min_sec=FROZEN_MIN_SEC, timeout_s=frozen_timeout,
+            )
+            f_silence = pool.submit(list_silence, video_path, timeout_s=silence_timeout)
+            f_thumb = pool.submit(get_thumbnail, video_path, 0.0, str(thumb_path))
+            bf_result = f_black.result()
+            ff_result = f_frozen.result()
+            sil_result = f_silence.result()
+            thumb_future = (thumb_path, f_thumb.result())
+
+        # 6. black_frames
         black_spans = (
             [s.model_dump() for s in bf_result.spans]
             if bf_result.ok else []
@@ -318,12 +339,6 @@ def run_qc_gate(
             complete = False
 
         # 7. frozen_frames: no interval ≥1.0s where the video didn't change
-        frozen_timeout = _remaining_budget(resolved_policy, qc_t0)
-        ff_result = list_frozen_frames(
-            video_path,
-            min_sec=FROZEN_MIN_SEC,
-            timeout_s=frozen_timeout,
-        )
         frozen_spans = (
             [s.model_dump() for s in ff_result.spans]
             if ff_result.ok else []
@@ -353,8 +368,6 @@ def run_qc_gate(
             complete = False
 
         # 8. silence
-        silence_timeout = _remaining_budget(resolved_policy, qc_t0)
-        sil_result = list_silence(video_path, timeout_s=silence_timeout)
         silence_error = getattr(sil_result, "error", None)
         silence_timed_out = _is_timeout(silence_error)
         checks.append(QCCheck(
@@ -394,8 +407,11 @@ def run_qc_gate(
     if resolved_policy.mode == "light":
         checks.append(_policy_skipped_check("thumbnail", resolved_policy))
     else:
-        thumb_path = Path(output_thumb_dir) / f"{Path(video_path).stem}_thumb.jpg"
-        thumb_result = get_thumbnail(video_path, 0.0, str(thumb_path))
+        if thumb_future is not None:
+            thumb_path, thumb_result = thumb_future
+        else:
+            thumb_path = Path(output_thumb_dir) / f"{Path(video_path).stem}_thumb.jpg"
+            thumb_result = get_thumbnail(video_path, 0.0, str(thumb_path))
         checks.append(QCCheck(
             name="thumbnail", passed=thumb_result.ok,
             detail=(

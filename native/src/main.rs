@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod bridge;
+mod live;
 mod ui;
 
 use bridge::Bridge;
@@ -56,6 +57,8 @@ struct Editor {
     skill: String,
     guide_rev: Value,
     player: Option<Player>,
+    monitor: Option<live::Live>,
+    cpu_only: bool,
     playing: bool,
     autoplay: bool,
     status: String,
@@ -154,10 +157,16 @@ impl Editor {
         }
     }
     fn act(&mut self, action: &str) {
-        self.send(json!({"action":action,"time":self.cursor,"id":self.selected}));
+        self.send(
+            json!({"action":action,"time":self.cursor,"id":self.selected,"live":action=="preview"}),
+        );
     }
     fn seek(&mut self, t: f64, fast: bool) {
         self.cursor = t.clamp(0., self.duration());
+        if let Some(live) = &mut self.monitor {
+            live.seek(self.cursor, fast);
+            self.playing = false;
+        }
         if let Some(p) = &self.player {
             p.pause();
             self.playing = false;
@@ -172,7 +181,10 @@ impl Editor {
         if self.duration() <= 0. {
             return;
         }
-        if let Some(p) = &self.player {
+        if let Some(live) = &mut self.monitor {
+            live.toggle();
+            self.playing = live.playing;
+        } else if let Some(p) = &self.player {
             if p.is_playing() {
                 p.pause();
                 self.playing = false;
@@ -246,6 +258,7 @@ impl Editor {
             let new = data["project"]["path"] != self.project["path"];
             let changed = new || data["project"]["revision"] != self.project["revision"];
             if changed {
+                self.monitor = None;
                 self.player = None;
                 self.playing = false;
                 self.autoplay = false;
@@ -306,7 +319,21 @@ impl Editor {
             self.proposal = data["proposal"].take();
             self.status = "Inspect the proposed changes before deciding.".into();
         }
+        if data["live"].is_object() {
+            if self.cursor >= self.duration() {
+                self.cursor = 0.;
+            }
+            self.player = None;
+            self.monitor = Some(live::Live::new(
+                data["live"].take(),
+                self.cursor,
+                self.autoplay,
+            ));
+            self.playing = self.autoplay;
+            self.autoplay = false;
+        }
         if let Some(path) = data["preview"].as_str() {
+            self.monitor = None;
             let player = Player::new(path.to_owned().into());
             if let Some(w) = &self.waker {
                 player.set_waker(w.clone())
@@ -352,6 +379,27 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
     while let Some(reply) = s.bridge.as_ref().and_then(|b| b.replies.try_recv().ok()) {
         changed |= reply.as_object().is_some_and(|o| !o.is_empty());
         s.update(reply, tx);
+    }
+    if let Some(live) = &mut s.monitor
+        && live.needs_tick()
+    {
+        tx.wake_after(Duration::from_millis(8));
+        match live.tick(s.volume) {
+            Ok(Some(time)) => {
+                s.cursor = time;
+                s.playing = live.playing;
+                changed = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                s.autoplay = s.playing;
+                s.playing = false;
+                s.monitor = None;
+                s.send(json!({"action":"preview","live":false}));
+                s.status = format!("Preparing a rendered preview ({e})");
+                changed = true;
+            }
+        }
     }
     if let Some(p) = &s.player {
         if let PlayerState::Failed(err) = p.state() {
@@ -419,7 +467,7 @@ fn dialog(s: &mut Editor, tx: &mut Tx, action: &'static str) {
                 .push(("MP4 video".into(), vec!["mp4".into()]));
         }
         tx.save_file(options,move |s:&mut Editor,answer,_|match answer{
-            Ok(Some(path))=>s.send(json!({"action":action,"path":path,"quality":if s.high_quality{"high"}else{"standard"}})),
+            Ok(Some(path))=>s.send(json!({"action":action,"path":path,"cpu":s.cpu_only,"quality":if s.high_quality{"high"}else{"standard"}})),
             Err(e)=>s.fail(e.to_string()),_=>()
         });
     }
@@ -455,6 +503,9 @@ fn keyboard(s: &mut Editor, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 fn main() {
+    // The icon build.rs embeds, for the title bar, taskbar and Alt+Tab.
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
     rune::App::new(AppSpec {
         setup: Some(setup),
         poll: Some(poll),

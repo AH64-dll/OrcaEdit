@@ -340,28 +340,27 @@ def _frame_pull_fallback_requested() -> bool:
 
 
 def _gpu_decode_available() -> bool:
-    """True if melt can actually decode with hwaccel=cuda (probed once).
-
-    The probe proves CUDA engages rather than silently falling back to CPU:
-    the same short clip is decoded with and without ``hwaccel=cuda``; CUDA is
-    only reported available when the CUDA run completes AND is meaningfully
-    faster than the CPU run. Without the timing comparison, a missing/broken
-    CUDA path would pass the probe via melt's silent CPU fallback.
-    """
+    """True if melt can actually decode with hwaccel=cuda (probed & cached)."""
     global _gpu_decode_ok
     if _gpu_decode_ok is not None:
         return _gpu_decode_ok
     import shutil as _sh
     import subprocess as _sp
     import time as _time
+    from open_edit.render.hw_accel import get_cached_probe, set_cached_probe
 
     melt_bin = _sh.which("melt")
     if melt_bin is None:
         _gpu_decode_ok = False
         return False
+    cached = get_cached_probe(melt_bin, "melt_cuda_decode")
+    if isinstance(cached, bool):
+        _gpu_decode_ok = cached
+        return cached
     from open_edit.render.cuda_fastpath import _cuda_probe, make_decode_probe
 
     if not _cuda_probe():
+        set_cached_probe(melt_bin, "melt_cuda_decode", False)
         _gpu_decode_ok = False
         return False
     with tempfile.TemporaryDirectory(prefix="orca-mlt-") as td:
@@ -385,10 +384,12 @@ def _gpu_decode_available() -> bool:
 
         rc_cuda, t_cuda = _run_cuda(True)
         if rc_cuda != 0:
+            set_cached_probe(melt_bin, "melt_cuda_decode", False)
             _gpu_decode_ok = False
             return False
         rc_cpu, t_cpu = _run_cuda(False)
         _gpu_decode_ok = rc_cpu == 0 and 0 < t_cuda < t_cpu * 0.6
+        set_cached_probe(melt_bin, "melt_cuda_decode", _gpu_decode_ok)
     return _gpu_decode_ok
 
 
@@ -504,6 +505,7 @@ def render_project(
 
     cache_lookup_t0 = time.monotonic()
     fingerprint = profile_fingerprint(profile, encoder_backend)
+    fingerprint += "|direct-v2=1"
     source_proxy_profile_fingerprint = (
         DEFAULT_SOURCE_PROXY_PROFILE.fingerprint()
         if source_media_policy == "proxy"
@@ -560,13 +562,10 @@ def render_project(
     whole_file_repair = requested_emission_profile in {
         "final", "review-artifact",
     }
-    # Previews (review-artifact / proxy) skip the repair machinery entirely:
-    # the black/frozen detectors + re-encode are a deliverable-QC concern, and
-    # even verify-only detection costs minutes on a 37-min source. Deliverables
-    # (final) keep full repair. OPEN_EDIT_REPAIR=1 re-enables detect+re-encode
-    # on previews; OPEN_EDIT_REPAIR_DETECT=1 runs detection-only (report only).
+    # Windows can misidentify dark colors and still shots as defects. Keep
+    # detection on for finals and require opt-in before replacing frames there.
     repair_reencode = whole_file_repair and (
-        requested_emission_profile == "final"
+        (os.name != "nt" and requested_emission_profile == "final")
         or _env_truthy("OPEN_EDIT_REPAIR")
     )
     repair_detect = whole_file_repair and (
@@ -805,7 +804,12 @@ def render_project(
     diagnostics["source_media_policy"] = plan.source_media_policy
     diagnostics["source_proxy_hits"] = dict(plan.source_proxy_hits)
     diagnostics["source_proxy_fallbacks"] = dict(plan.source_proxy_fallbacks)
-    if whole_file_repair and repair_detect:
+    # Analysis reads the same immutable source files as the encoder. The report
+    # is required before repair, so join it before leaving the pipe below.
+    overlap_scan = os.name == "nt" and whole_file_repair and repair_detect and not frame_pull_enabled
+    if overlap_scan:
+        source_baseline = {}
+    elif whole_file_repair and repair_detect:
         source_baseline = collect_source_baseline(
             plan.melt_timeline, plan.asset_paths,
             cache_dir=workdir / "render_cache",
@@ -886,6 +890,17 @@ def render_project(
     output_mp4 = workdir / f"{product_stem}.mp4"
 
     spec = resolve_encoder_args(profile, encoder_backend)
+    if (mode == "final" and spec.vcodec == "h264_nvenc"
+            and profile.vb is None and profile.crf is None and "-maxrate" in spec.ffmpeg_args):
+        # The base VBR choices are for 1080p30. Allow headroom for 60 fps / UHD.
+        pixel_rate = profile.width * profile.height * profile.frame_rate_num / profile.frame_rate_den
+        factor = min(4.0, max(1.0, pixel_rate / (1920 * 1080 * 30)))
+        args = list(spec.ffmpeg_args)
+        for i, arg in enumerate(args[:-1]):
+            if arg in {"-b:v", "-maxrate", "-bufsize"} and args[i+1].endswith("M"):
+                args[i+1] = f"{round(float(args[i+1][:-1]) * factor)}M"
+        spec = dataclasses.replace(spec, ffmpeg_args=tuple(args))
+    diagnostics["profile"]["encoder"] = spec.vcodec
     audio_bitrate = profile.ab or ("320k" if mode == "final" else "96k")
     cmds = build_pipe_commands(
         melt_bin, xml_path, output_mp4, profile, spec, plan.overlay_clips,
@@ -1035,6 +1050,17 @@ def render_project(
             effective_cmds = dataclasses.replace(cmds, melt_audio_cmd=[], ffmpeg_cmd=ffmpeg_args)
 
         if not frame_pull_enabled:
+            if (requested_emission_profile in {"final", "review-artifact"}
+                    and os.environ.get("ORCA_DIRECT_VIDEO", "1") == "1"):
+                from open_edit.render.direct_video import run_direct
+
+                direct = run_direct(plan, profile, effective_cmds, melt_timeout, diagnostics)
+                if direct is not None:
+                    mode_tag = diagnostics.get("direct_video", {}).get("mode", "")
+                    diagnostics["decode_backend"] = (
+                        "cuda" if mode_tag in ("cuda_zero_copy", "nvdec_gpu") else "cpu"
+                    )
+                    return direct
             # Try the pure-ffmpeg CUDA fast path first when the timeline is
             # simple enough; fall back to the melt pipe on any ineligibility
             # or failure. Only whole-file emissions qualify (no trimming).
@@ -1109,7 +1135,17 @@ def render_project(
 
     t0 = time.monotonic()
     try:
-        result = _run_render_pipe()
+        if overlap_scan:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                scan = pool.submit(collect_source_baseline, plan.melt_timeline,
+                                   plan.asset_paths, cache_dir=workdir / "render_cache")
+                result = _run_render_pipe()
+                source_baseline = scan.result()
+                diagnostics["source_baseline"] = source_baseline
+        else:
+            result = _run_render_pipe()
     except PipeRunError as exc:
         _record_frame_pull_result(error=exc)
         if frame_pull_enabled and _frame_pull_fallback_requested():

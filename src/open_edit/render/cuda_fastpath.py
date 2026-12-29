@@ -48,6 +48,11 @@ class CudaFastPathResult:
 
 
 def _ffmpeg() -> str | None:
+    from open_edit.render.hw_accel import resolve_gpu_ffmpeg
+
+    path, caps = resolve_gpu_ffmpeg()
+    if path and caps.get("scale_cuda") and caps.get("cuda_decode"):
+        return path
     return shutil.which("ffmpeg")
 
 
@@ -70,7 +75,7 @@ def make_decode_probe(directory: Path) -> Path | None:
 
 
 def _cuda_probe() -> bool:
-    """Check the actual decode, scale and NVENC path once per process."""
+    """Check the actual decode, scale and NVENC path once (cached on disk)."""
     import os
 
     if os.environ.get("OPEN_EDIT_CUDA_FASTPATH") == "0":
@@ -78,22 +83,12 @@ def _cuda_probe() -> bool:
     global _cuda_probe_ok
     if _cuda_probe_ok is not None:
         return _cuda_probe_ok
-    try:
-        with tempfile.TemporaryDirectory(prefix="orca-cuda-") as td:
-            clip = make_decode_probe(Path(td))
-            if clip is None:
-                _cuda_probe_ok = False
-                return False
-            proc = subprocess.run(
-                ["ffmpeg", "-nostdin", "-v", "error", "-hwaccel", "cuda",
-                 "-hwaccel_output_format", "cuda", "-i", str(clip),
-                 "-vf", "scale_cuda=256:256", "-frames:v", "1", "-c:v", "h264_nvenc",
-                 "-f", "null", "-"],
-                capture_output=True, timeout=15, check=False,
-            )
-            _cuda_probe_ok = proc.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        _cuda_probe_ok = False
+    from open_edit.render.hw_accel import resolve_gpu_ffmpeg
+
+    path, caps = resolve_gpu_ffmpeg()
+    _cuda_probe_ok = bool(
+        path and caps.get("cuda_decode") and caps.get("scale_cuda") and caps.get("nvenc_h264")
+    )
     return _cuda_probe_ok
 
 
@@ -196,8 +191,9 @@ def build_cuda_fastpath_command(
         return None
     source_first_frame = round(clip.in_point_sec * fps_num / fps_den) + first_frame
     fps = fps_num / fps_den
+    ffmpeg_bin = _ffmpeg() or "ffmpeg"
     cmd = [
-        "ffmpeg", "-y",
+        ffmpeg_bin, "-y",
         "-hwaccel", "cuda",
         "-hwaccel_output_format", "cuda",
         "-i", media,

@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import struct
@@ -194,7 +195,8 @@ def inspect_pe(exe_path: Path) -> dict:
         )
 
     dlls: list[str] = []
-    objdump = shutil.which("x86_64-w64-mingw32-objdump") or shutil.which("objdump")
+    objdump = (shutil.which("llvm-objdump.exe") or shutil.which("x86_64-w64-mingw32-objdump")
+               or shutil.which("objdump"))
     if objdump:
         proc = subprocess.run(
             [objdump, "-p", str(exe_path)],
@@ -457,14 +459,14 @@ def write_packaging_notes(
     )
     text = f"""# Packaging notes | Orca Editor {version} (Rune native GUI)
 
-This bundle was built by `scripts/package_rune_windows.py` on Linux.
-**No Windows installation, PowerShell execution, GUI rendering, codec playback, or export test was run during packaging.**
+This bundle was built by `scripts/package_rune_windows.py` on {platform.system()}.
+Packaging verifies the files and native imports. Run playback and export tests separately on the target Windows PC.
 
 ## Build identity
 
 - Version (PEP 440 / wheel): `{version}`
 - Install directory: `%LOCALAPPDATA%\\OrcaEditor\\{install_dir}`
-- Default projects root: `%LOCALAPPDATA%\\OrcaEditor\\{projects_dir}`
+- Setup uses `%USERPROFILE%\\Orca Projects`. The ZIP installer defaults to `%LOCALAPPDATA%\\OrcaEditor\\{projects_dir}`.
 - Pinned Rune git commit: `{rune_rev}`
 
 ## Native GUI executable (`OrcaEditor.exe`)
@@ -608,10 +610,11 @@ def verify_bundle_zip(
         exe_sha = sha256_bytes(exe_bytes)
         if expected_exe_sha256 and exe_sha != expected_exe_sha256:
             raise RuntimeError("Bundled OrcaEditor.exe SHA-256 differs from source executable")
-        with tempfile.NamedTemporaryFile(suffix=".exe") as tmp_exe:
-            tmp_exe.write(exe_bytes)
-            tmp_exe.flush()
-            inspect_pe(Path(tmp_exe.name))
+        # Windows locks a delete-on-close file against the PE inspector.
+        with tempfile.TemporaryDirectory(prefix="orca-pe-") as folder:
+            tmp_exe = Path(folder) / "OrcaEditor.exe"
+            tmp_exe.write_bytes(exe_bytes)
+            inspect_pe(tmp_exe)
 
         # Verify Start-Orca.ps1 uses native path only (no web launch).
         start_ps = zf.read("Start-Orca.ps1").decode("utf-8")

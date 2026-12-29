@@ -160,6 +160,87 @@ def _store_baseline_cache(
         pass
 
 
+def _combined_black_and_freeze_scan(
+    path: str,
+    *,
+    scale_height: int = DEFAULT_SCALE_HEIGHT,
+    out_sec: float = 0.0,
+) -> tuple[list[Any], list[Any], list[str]] | None:
+    """Single-pass NVDEC/CPU FFmpeg scan computing BOTH blackdetect and freezedetect.
+
+    Decoding the source once instead of twice cuts CPU & memory bandwidth in half
+    and uses NVDEC hardware decoding on NVIDIA GPUs when available.
+    """
+    from open_edit.qc.black_frames import (
+        DEFAULT_BLACK_MIN_SEC,
+        DEFAULT_BLACK_THRESHOLD,
+        DEFAULT_PICTURE_BLACK_RATIO,
+        _parse_blackdetect,
+    )
+    from open_edit.qc.frozen_frames import (
+        DEFAULT_FREEZE_MIN_SEC,
+        DEFAULT_FREEZE_NOISE_DB,
+        _parse_freezedetect,
+    )
+    from open_edit.render.hw_accel import resolve_gpu_ffmpeg
+
+    ff_bin, caps = resolve_gpu_ffmpeg()
+    if not ff_bin:
+        ff_bin = shutil.which("ffmpeg")
+    if not ff_bin:
+        return None
+
+    vf = (
+        f"scale=-2:{int(scale_height)}:flags=fast_bilinear,"
+        f"blackdetect=d={DEFAULT_BLACK_MIN_SEC}:pix_th={DEFAULT_BLACK_THRESHOLD}:pic_th={DEFAULT_PICTURE_BLACK_RATIO},"
+        f"freezedetect=n={DEFAULT_FREEZE_NOISE_DB}dB:d={DEFAULT_FREEZE_MIN_SEC}"
+    )
+
+    def _run_scan(use_cuda: bool) -> subprocess.CompletedProcess | None:
+        cmd = [ff_bin, "-nostdin", "-hide_banner"]
+        if use_cuda:
+            cmd += ["-hwaccel", "cuda"]
+        if out_sec > 0:
+            cmd += ["-t", f"{out_sec:.3f}"]
+        cmd += ["-i", path, "-vf", vf, "-an", "-f", "null", "-"]
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "timeout": 120.0,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            return subprocess.run(cmd, **kwargs)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    proc = _run_scan(bool(caps.get("cuda_decode")))
+    if proc is None or proc.returncode != 0:
+        if caps.get("cuda_decode"):
+            proc = _run_scan(False)
+    if proc is None or proc.returncode != 0:
+        return None
+    stderr = proc.stderr or ""
+    try:
+        total_dur = out_sec if out_sec > 0 else probe_duration(path)
+    except Exception:
+        total_dur = None
+    blacks = _parse_blackdetect(stderr, base_offset=0.0)
+    frozens = _parse_freezedetect(stderr, total_duration=total_dur, base_offset=0.0)
+    return blacks, frozens, []
+
+
+def _source_sha256(path: Path, asset_hash: str) -> str:
+    # CAS assets are stored as immutable SHA-256 content-addressed files;
+    # avoid re-reading gigabytes of media on every export.
+    if len(asset_hash) == 64 and path.stem == asset_hash and path.parent.parent.name == "assets":
+        return asset_hash
+    return _hash_file(path)
+
+
 def collect_source_baseline(
     timeline: Timeline,
     asset_paths: dict[str, str],
@@ -217,7 +298,7 @@ def collect_source_baseline(
                     frozen_by_path[key] = []
                     continue
                 try:
-                    source_hashes[clip.asset_hash] = _hash_file(path)
+                    source_hashes[clip.asset_hash] = _source_sha256(path, clip.asset_hash)
                     # Per-asset baseline cache: unchanged source + extent skips
                     # the CPU black/freeze re-scan entirely.
                     cached: dict[str, Any] | None = None
@@ -232,40 +313,63 @@ def collect_source_baseline(
                         black_by_path[key] = cached.get("black", [])
                         frozen_by_path[key] = cached.get("frozen", [])
                     else:
-                        black_result = list_black_frames(
-                            str(path),
-                            scale_height=DEFAULT_SCALE_HEIGHT,
-                            out_sec=source_end_by_path.get(key, 0.0),
+                        extent = source_end_by_path.get(key, 0.0)
+                        combined = _combined_black_and_freeze_scan(
+                            str(path), scale_height=DEFAULT_SCALE_HEIGHT, out_sec=extent,
                         )
-                        frozen_result = list_frozen_frames(
-                            str(path),
-                            out_sec=source_end_by_path.get(key, 0.0),
-                        )
-                        black_by_path[key] = (
-                            black_result.spans if black_result.ok else []
-                        )
-                        frozen_by_path[key] = (
-                            frozen_result.spans if frozen_result.ok else []
-                        )
-                        if cache_dir is not None and black_result.ok and frozen_result.ok:
-                            _store_baseline_cache(
-                                cache_dir,
-                                clip.asset_hash,
-                                source_hashes[clip.asset_hash],
-                                source_end_by_path.get(key, 0.0),
-                                black_by_path[key],
-                                frozen_by_path[key],
+                        if combined is not None:
+                            black_by_path[key], frozen_by_path[key], _ = combined
+                            if cache_dir is not None:
+                                _store_baseline_cache(
+                                    cache_dir,
+                                    clip.asset_hash,
+                                    source_hashes[clip.asset_hash],
+                                    extent,
+                                    black_by_path[key],
+                                    frozen_by_path[key],
+                                )
+                        else:
+                            from concurrent.futures import ThreadPoolExecutor
+
+                            with ThreadPoolExecutor(max_workers=2) as pool:
+                                f_b = pool.submit(
+                                    list_black_frames,
+                                    str(path),
+                                    scale_height=DEFAULT_SCALE_HEIGHT,
+                                    out_sec=extent,
+                                )
+                                f_f = pool.submit(
+                                    list_frozen_frames,
+                                    str(path),
+                                    out_sec=extent,
+                                )
+                                black_result = f_b.result()
+                                frozen_result = f_f.result()
+                            black_by_path[key] = (
+                                black_result.spans if black_result.ok else []
                             )
-                        if not black_result.ok and black_result.error:
-                            errors.append({
-                                "asset_hash": clip.asset_hash,
-                                "error": black_result.error,
-                            })
-                        if not frozen_result.ok and frozen_result.error:
-                            errors.append({
-                                "asset_hash": clip.asset_hash,
-                                "error": frozen_result.error,
-                            })
+                            frozen_by_path[key] = (
+                                frozen_result.spans if frozen_result.ok else []
+                            )
+                            if cache_dir is not None and black_result.ok and frozen_result.ok:
+                                _store_baseline_cache(
+                                    cache_dir,
+                                    clip.asset_hash,
+                                    source_hashes[clip.asset_hash],
+                                    extent,
+                                    black_by_path[key],
+                                    frozen_by_path[key],
+                                )
+                            if not black_result.ok and black_result.error:
+                                errors.append({
+                                    "asset_hash": clip.asset_hash,
+                                    "error": black_result.error,
+                                })
+                            if not frozen_result.ok and frozen_result.error:
+                                errors.append({
+                                    "asset_hash": clip.asset_hash,
+                                    "error": frozen_result.error,
+                                })
                 except (OSError, subprocess.SubprocessError) as exc:
                     black_by_path[key] = []
                     frozen_by_path[key] = []

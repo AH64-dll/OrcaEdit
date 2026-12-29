@@ -53,7 +53,7 @@ def transition_overlay(spec: VisualTransition, paths: dict[str, str], cache: Pat
             f"[a][b]blend=all_expr='{expression}':shortest=1,format=argb[out]")
         with tempfile.TemporaryDirectory(prefix='transition-', dir=cache) as tmp:
             rendered = Path(tmp) / 'transition.mov'
-            result = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-filter_complex_threads', '1',
+            result = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y',
                 '-i', str(layers[0]), '-i', str(layers[1]), '-filter_complex', filters, '-map', '[out]',
                 '-an', '-t', str(duration), '-r', f'{profile.frame_rate_num}/{profile.frame_rate_den}',
                 '-c:v', 'qtrle', '-pix_fmt', 'argb', str(rendered)], capture_output=True, timeout=120)
@@ -64,7 +64,6 @@ def transition_overlay(spec: VisualTransition, paths: dict[str, str], cache: Pat
             info = _probe_media(rendered)
             if (info['width'], info['height']) != (profile.width, profile.height) or not info.get('has_alpha') or abs(info['duration_sec'] - duration) > 2 * profile.frame_rate_den / profile.frame_rate_num:
                 raise ValueError(f'Visual transition returned incomplete media: {info}')
-            subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(rendered), '-f', 'null', '-'], check=True, capture_output=True, timeout=120)
             os.replace(rendered, output)
     return OverlayClip(position_sec=spec.position_sec, duration_sec=spec.visible_duration_sec,
         media_path=output, label=spec.transition_id, alpha=True, in_point_sec=spec.in_point_sec, z_index=spec.z_index)

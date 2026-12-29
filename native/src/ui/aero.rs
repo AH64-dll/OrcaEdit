@@ -504,11 +504,15 @@ fn library(s: &Editor) -> El {
                                     .grow(1.)
                                     .gap(4.)
                                     .child(caption(string(&a["name"])).truncate_middle())
-                                    .child(small(format!(
-                                        "{}  ·  {}",
-                                        string(&a["kind"]),
-                                        stamp(number(&a["length"]))
-                                    ))),
+                                    .child(small(if a["kind"] == "image" {
+                                        "image  ·  5s still".into()
+                                    } else {
+                                        format!(
+                                            "{}  ·  {}",
+                                            string(&a["kind"]),
+                                            stamp(number(&a["length"]))
+                                        )
+                                    })),
                             )
                             .child(icon(&PLUS, 16.).color(c(BLUE)))
                             .on_press(move |s: &mut Editor| {
@@ -704,6 +708,8 @@ fn monitor(s: &Editor, width: f32) -> El {
         "Select a project"
     } else if !s.rendering.is_empty() {
         "Rendering…"
+    } else if s.monitor.is_some() {
+        "Live"
     } else if s.player.is_some() {
         "Up to date"
     } else if s.duration() > 0. {
@@ -718,7 +724,9 @@ fn monitor(s: &Editor, width: f32) -> El {
         .gap(7.)
         .fill(c(0x0b1118))
         .border(1., c(0x353940));
-    if let Some(p) = &s.player {
+    if let Some(live)=&s.monitor {
+        screen=screen.native_surface(&live.surface,SurfaceFit::Fit).on_press(|s:&mut Editor|s.toggle());
+    } else if let Some(p) = &s.player {
         screen = screen
             .fill(c(0x0b0c0e))
             .video(p, SurfaceFit::Fit)
@@ -739,7 +747,7 @@ fn monitor(s: &Editor, width: f32) -> El {
             (
                 "Preview timeline",
                 ["Play the current revision in the monitor.", ""],
-                "Render preview",
+                "Preview",
             )
         } else if no_media {
             (
@@ -796,7 +804,7 @@ fn monitor(s: &Editor, width: f32) -> El {
             rail()
                 .child(caption("Program monitor"))
                 .child(space())
-                .child(small(if s.player.is_some() {
+                .child(small(if s.player.is_some() || s.monitor.is_some() {
                     "Preview"
                 } else {
                     "Source"
@@ -824,7 +832,7 @@ pub(super) fn studio(s: &Editor) -> El {
         } else {
             header = header.child(control(
                 "graphics-preview",
-                "Render preview",
+                "Preview",
                 if s.duration() > 0. { Blue } else { Disabled },
                 |s, _| {
                     s.workspace = Workspace::Edit;
@@ -913,7 +921,7 @@ pub(super) fn studio(s: &Editor) -> El {
         );
     if ready == Disabled {
         body = body.child(hint(
-            "Text and shape layers require the optional graphics worker.",
+            "Text and shape layers are not installed. To add them, close Orca, run Orca Editor Setup again and tick \"Text and shape layers\". Captions work without them.",
         ));
     }
     for (title, kind, items) in [

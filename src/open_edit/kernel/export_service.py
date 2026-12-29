@@ -210,6 +210,49 @@ def export_defaults(root: Path) -> dict:
     }
 
 
+def _reuse_baseline_cache(source_root: Path, render_workdir: Path) -> None:
+    """Share immutable per-asset source-baseline scans across frozen exports."""
+    src_dir = source_root / ".open_edit" / "render_cache" / "source_baseline"
+    dst_dir = render_workdir / "render_cache" / "source_baseline"
+    if not src_dir.is_dir():
+        return
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for item in src_dir.glob("*.json"):
+            if item.is_file() and not item.is_symlink():
+                target = dst_dir / item.name
+                if not target.exists():
+                    try:
+                        os.link(item, target)
+                    except OSError:
+                        shutil.copy2(item, target)
+    except OSError:
+        pass
+
+
+def _persist_baseline_cache(render_workdir: Path, dest_root: Path) -> None:
+    """Save newly computed per-asset source-baseline scans back to the project."""
+    src_dir = render_workdir / "render_cache" / "source_baseline"
+    dst_dir = dest_root / ".open_edit" / "render_cache" / "source_baseline"
+    if not src_dir.is_dir():
+        return
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for item in src_dir.glob("*.json"):
+            if item.is_file() and not item.is_symlink():
+                target = dst_dir / item.name
+                if not target.exists():
+                    tmp = dst_dir / f".{item.name}.{uuid.uuid4().hex}.tmp"
+                    try:
+                        shutil.copy2(item, tmp)
+                        tmp.replace(target)
+                    finally:
+                        with suppress(OSError):
+                            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _reuse_graphics_cache(source: Path, target: Path,
                          documents: set[tuple[str, float, int]] | None = None) -> int:
     """Retain completed, content-addressed graphics without sharing mutable source."""
@@ -316,6 +359,7 @@ def capture_export(root: Path, expected_revision: int, settings: ExportSettings)
         _reuse_graphics_cache(root, frozen, {
             (doc['source'], doc['duration_sec'], doc['fps'])
             for doc in timeline.graphics_documents.values()})
+        _reuse_baseline_cache(root, folder / "render")
         if timeline.duration_sec <= 0:
             raise ValueError("Add media or a composition before exporting")
         if settings.range_mode == "range" and settings.end_sec > timeline.duration_sec + 1e-6:
@@ -349,69 +393,92 @@ def capture_export(root: Path, expected_revision: int, settings: ExportSettings)
 def verify_export(
     path: Path, settings: ExportSettings, duration: float, *, expected_audio: bool | None = None
 ) -> dict:
-    from open_edit.storage.assets import _probe_media
-
-    info = _probe_media(str(path))
-    if (info.get("width"), info.get("height")) != (settings.width, settings.height):
+    # Single ffprobe reads both video and audio stream metadata in one process.
+    probe_raw = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+                str(path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+    )
+    streams = probe_raw.get("streams") or []
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if vstream is None:
+        raise ValueError("Export has no video stream")
+    if (int(vstream.get("width", 0)), int(vstream.get("height", 0))) != (settings.width, settings.height):
         raise ValueError("Export has incorrect dimensions")
     fps = settings.fps_num / settings.fps_den
-    if abs(info.get("fps", 0) - fps) > 0.02 or abs(info.get("duration_sec", 0) - duration) > max(
-        0.15, 2 / fps
-    ):
+    fps_str = vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or "0/1"
+    try:
+        probed_fps = float(Fraction(fps_str))
+    except (ValueError, ZeroDivisionError):
+        probed_fps = 0.0
+    probed_dur = float(
+        probe_raw.get("format", {}).get("duration")
+        or vstream.get("duration")
+        or 0.0
+    )
+    if abs(probed_fps - fps) > 0.02 or abs(probed_dur - duration) > max(0.15, 2 / fps):
         raise ValueError("Export has incorrect frame rate or duration")
     expected_codec = {"h264": "h264", "hevc": "hevc", "av1": "av1"}[settings.codec]
-    if info.get("codec") != expected_codec:
+    vcodec_name = str(vstream.get("codec_name", ""))
+    if vcodec_name != expected_codec:
         raise ValueError("Export has an unexpected video codec")
+
     # Complete decoding catches truncated packets which a metadata probe misses.
+    # Use multi-threaded decode, or NVDEC for long high-res files where GPU init amortizes.
+    decode_cmd = ["ffmpeg", "-nostdin", "-v", "error", "-xerror"]
+    use_cuda_verify = False
+    if duration * settings.width * settings.height >= 15.0 * 1920 * 1080 and vcodec_name in ("h264", "hevc", "av1"):
+        from open_edit.render.hw_accel import resolve_gpu_ffmpeg
+        ff_gpu, caps = resolve_gpu_ffmpeg()
+        if ff_gpu and caps.get("cuda_decode"):
+            decode_cmd = [ff_gpu, "-nostdin", "-v", "error", "-xerror", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+            use_cuda_verify = True
+    if not use_cuda_verify:
+        decode_cmd += ["-threads", "0"]
+    decode_cmd += ["-i", str(path), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]
     result = subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            str(path),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-f",
-            "null",
-            "-",
-        ],
+        decode_cmd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=max(120, min(14400, duration * 10)),
     )
+    if result.returncode and use_cuda_verify:
+        # Retry on CPU before failing verification in case CUDA decode rejected a profile.
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "0",
+             "-i", str(path), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=max(120, min(14400, duration * 10)),
+        )
     if result.returncode:
         raise ValueError(
             "Export failed its complete decode check: "
             + result.stderr.decode(errors="replace")[-1000:]
         )
-    if not settings.audio and info.get("has_audio"):
+    has_audio = astream is not None
+    if not settings.audio and has_audio:
         raise ValueError("Export unexpectedly contains audio")
-    if expected_audio is not None and bool(info.get("has_audio")) != expected_audio:
+    if expected_audio is not None and has_audio != expected_audio:
         raise ValueError("Export lost its expected audio stream")
-    if info.get("has_audio"):
-        stream = json.loads(
-            subprocess.check_output(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "a:0",
-                    "-show_streams",
-                    "-of",
-                    "json",
-                    str(path),
-                ], timeout=30,
-            )
-        )["streams"][0]
+    if has_audio:
         if (
-            stream["codec_name"] != settings.audio_codec
-            or int(stream["sample_rate"]) != settings.audio_sample_rate
-            or stream["channels"] != settings.audio_channels
+            astream.get("codec_name") != settings.audio_codec
+            or int(astream.get("sample_rate", 0)) != settings.audio_sample_rate
+            or int(astream.get("channels", 0)) != settings.audio_channels
         ):
             raise ValueError("Export has incorrect audio settings")
     return {
@@ -419,14 +486,16 @@ def verify_export(
         "complete": True,
         "dimensions": [settings.width, settings.height],
         "fps": fps,
-        "duration_sec": info["duration_sec"],
-        "codec": info["codec"],
-        "audio": info.get("has_audio", False),
+        "duration_sec": probed_dur,
+        "codec": vcodec_name,
+        "audio": has_audio,
         "full_decode": True,
     }
 
 
-def publish_export(source: Path, settings: ExportSettings, duration: float) -> tuple[Path, dict]:
+def publish_export(source: Path, settings: ExportSettings, duration: float, *,
+                   encoded_aac_kbps: int | None = None,
+                   fast_copy_ready: bool = False) -> tuple[Path, dict]:
     """Verify on the destination filesystem, then atomically create a unique name."""
     folder = Path(settings.folder).expanduser() if settings.folder else desktop_directory()
     if not folder.is_absolute():
@@ -443,61 +512,99 @@ def publish_export(source: Path, settings: ExportSettings, duration: float) -> t
     os.close(handle)
     temporary = Path(pending)
     try:
-        args = [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            str(source),
-            "-map",
-            "0:v:0",
-            "-c:v",
-            "copy",
-        ]
-        if settings.audio:
-            args += [
-                "-map",
-                "0:a?",
-                "-c:a",
-                settings.audio_codec,
-                "-ar",
-                str(settings.audio_sample_rate),
-                "-ac",
-                str(settings.audio_channels),
-            ]
-            if settings.audio_codec != "pcm_s16le":
-                args += ["-b:a", f"{settings.audio_bitrate_kbps}k"]
-        else:
-            args += ["-an"]
-        if settings.container in ("mp4", "mov"):
-            args += ["-movflags", "+faststart"]
-        if settings.codec == "hevc" and settings.container in ("mp4", "mov"):
-            args += ["-tag:v", "hvc1"]
-        args += [
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-colorspace",
-            "bt709",
-            str(temporary),
-        ]
-        result = subprocess.run(
-            args, capture_output=True, timeout=max(120, min(14400, duration * 10))
-        )
-        if result.returncode:
-            raise ValueError(
-                "Export packaging failed: " + result.stderr.decode(errors="replace")[-1000:]
+        # Single source probe checks both audio stream presence and copy eligibility.
+        src_streams = json.loads(
+            subprocess.check_output(
+                [
+                    "ffprobe", "-v", "error", "-show_streams", "-of", "json", str(source)
+                ],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
             )
-        from open_edit.storage.assets import _probe_media
+        ).get("streams") or []
+        src_audio = next((s for s in src_streams if s.get("codec_type") == "audio"), None)
+        copy_audio = bool(
+            settings.audio
+            and settings.audio_codec == "aac"
+            and encoded_aac_kbps == settings.audio_bitrate_kbps
+            and src_audio is not None
+            and src_audio.get("codec_name") == "aac"
+            and int(src_audio.get("sample_rate", 0)) == settings.audio_sample_rate
+            and int(src_audio.get("channels", 0)) == settings.audio_channels
+        )
 
+        # Skip redundant remux when source is already packaged with +faststart,
+        # matching container/codec/bt709 tags, and matching audio stream.
+        skip_remux = (
+            fast_copy_ready
+            and source.suffix.lower() == "." + settings.container
+            and settings.container == "mp4"
+            and settings.codec != "hevc"
+            and (
+                (not settings.audio and src_audio is None)
+                or (settings.audio and (copy_audio or src_audio is None))
+            )
+        )
+        if skip_remux:
+            shutil.copyfile(source, temporary)
+        else:
+            args = [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(source),
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+            ]
+            if copy_audio:
+                args += ["-map", "0:a:0", "-c:a", "copy"]
+            elif settings.audio:
+                args += [
+                    "-map",
+                    "0:a?",
+                    "-c:a",
+                    settings.audio_codec,
+                    "-ar",
+                    str(settings.audio_sample_rate),
+                    "-ac",
+                    str(settings.audio_channels),
+                ]
+                if settings.audio_codec != "pcm_s16le":
+                    args += ["-b:a", f"{settings.audio_bitrate_kbps}k"]
+            else:
+                args += ["-an"]
+            if settings.container in ("mp4", "mov"):
+                args += ["-movflags", "+faststart"]
+            if settings.codec == "hevc" and settings.container in ("mp4", "mov"):
+                args += ["-tag:v", "hvc1"]
+            args += [
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+                str(temporary),
+            ]
+            result = subprocess.run(
+                args, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=max(120, min(14400, duration * 10)),
+            )
+            if result.returncode:
+                raise ValueError(
+                    "Export packaging failed: " + result.stderr.decode(errors="replace")[-1000:]
+                )
         report = verify_export(
             temporary,
             settings,
             duration,
-            expected_audio=settings.audio and bool(_probe_media(str(source)).get("has_audio")),
+            expected_audio=settings.audio and (src_audio is not None),
         )
         with temporary.open("r+b") as file:
             os.fsync(file.fileno())
@@ -609,6 +716,7 @@ def execute_export(root: Path, payload: dict, job_id: str) -> dict:
                 for doc in timeline.graphics_documents.values()})
             result = _execute_frozen_export(root, payload, folder)
             _reuse_graphics_cache(folder / 'project', root)
+            _persist_baseline_cache(folder / 'render', root)
         return result
     finally:
         _discard_export_snapshot(root, payload, output_path=result["output_path"] if result else None)
@@ -640,8 +748,13 @@ def _execute_frozen_export(root: Path, payload: dict, folder: Path) -> dict:
             plane="both",
         )
     backend = None if settings.encoder == "auto" else settings.encoder
+    if settings.encoder == "auto" and (settings.width < 160 or settings.height < 128):
+        backend = "cpu"
     encoder = select_encoder(backend, tier=settings.quality, codec=settings.codec)
     speed = settings.speed
+    if (os.name == "nt" and settings.encoder == "auto" and encoder.vcodec == "libx264"
+            and settings.quality == "standard" and speed == "balanced"):
+        speed = "fast"
     if encoder.vcodec.endswith("_nvenc"):
         preset = {"fast": "p2", "balanced": "p5", "slow": "p7"}[speed]
     elif encoder.vcodec == "libsvtav1":
@@ -662,7 +775,7 @@ def _execute_frozen_export(root: Path, payload: dict, folder: Path) -> dict:
         overrides["crf"] = settings.crf
     if settings.rate_control == "bitrate":
         overrides["vb"] = f"{round(settings.bitrate_mbps * 1000)}k"
-    result = render_project(
+    options = dict(
         project_id=root.name,
         project_dir=frozen,
         workdir=folder / "render",
@@ -673,9 +786,36 @@ def _execute_frozen_export(root: Path, payload: dict, folder: Path) -> dict:
         timeline_override=timeline,
         force=True,
     )
+    result = render_project(**options)
+    fallback = False
+    if (not result.ok and settings.encoder == "auto"
+            and not encoder.vcodec.startswith("lib")):
+        # A driver can pass the short probe but reject a specific encode.
+        # Keep the same snapshot, frame rate, quality, and verification.
+        backend = "cpu"
+        encoder = select_encoder(backend, tier=settings.quality, codec=settings.codec)
+        overrides["preset"] = ({"fast": "10", "balanced": "8", "slow": "4"} if
+                                encoder.vcodec == "libsvtav1" else
+                                {"fast": "veryfast", "balanced": "medium", "slow": "slow"})[speed]
+        options["encoder_backend"] = backend
+        result = render_project(**options)
+        fallback = True
     if not result.ok:
         raise ValueError(result.error or "Export render failed")
-    final, report = publish_export(Path(result.output_path), settings, timeline.duration_sec)
+    # Avoid a second lossy AAC pass when the final mixer already supplied
+    # the requested stream. Repaired media and custom output settings retain
+    # the regular transcode path. Verification still decodes every frame.
+    diag = result.diagnostics or {}
+    reuse = (diag.get("profile", {}).get("audio_bitrate") == "320k"
+             and not diag.get("repair", {}).get("changed", False))
+    fast_copy_ready = bool(
+        reuse and diag.get("direct_video", {}).get("used")
+    )
+    final, report = publish_export(
+        Path(result.output_path), settings, timeline.duration_sec,
+        encoded_aac_kbps=320 if reuse else None,
+        fast_copy_ready=fast_copy_ready,
+    )
     out = result.model_dump(mode="json")
     out.update(
         output_path=str(final),
@@ -687,5 +827,8 @@ def _execute_frozen_export(root: Path, payload: dict, folder: Path) -> dict:
         encoder_backend=resolve_backend(backend),
         duration_sec=timeline.duration_sec,
     )
-    out["encoder"] = encoder.vcodec
+    out["encoder"] = out.get("diagnostics", {}).get("profile", {}).get("encoder", encoder.vcodec)
+    out["encoder_backend"] = "cpu" if out["encoder"].startswith("lib") else "gpu"
+    if fallback:
+        out["warnings"].append("Hardware render failed. Retried with the CPU encoder.")
     return out

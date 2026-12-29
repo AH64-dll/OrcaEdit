@@ -97,6 +97,7 @@ def overlay_filter_chain(
             f"[sharp][blurred]overlay=0:0:enable='{enable}'[base]"
         )
     last = "[base]" if blur_windows else "[0:v]"
+    needs_rgb_convert = False
     for i, ov in enumerate(overlays, start=1):
         end = ov.position_sec + ov.duration_sec
         # A rounded decimal timestamp can skip the first frame at 2/30 s.
@@ -119,6 +120,7 @@ def overlay_filter_chain(
         if getattr(ov, 'region_effect', None):
             # The mask follows source-time keyframes; filtering uses the actual
             # composited image, including prior color/effect corrections.
+            needs_rgb_convert = True
             filters.append(f'{last}format=gbrp,split=2[sharp{i}][filter{i}]')
             strength = max(1, min(round(ov.region_strength), min(width, height)//4))
             filtered = f'boxblur={strength}:2' if ov.region_effect == 'blur' else (
@@ -130,15 +132,44 @@ def overlay_filter_chain(
             filters.append(f"[sharp{i}][changed{i}][mask{i}]maskedmerge=enable='{window}'{out_label}")
             last = f'[v{i}]'
             continue
+        if getattr(ov, 'still', False) and getattr(ov, 'label', '').startswith('caption:'):
+            # Crop static caption PNG to its non-empty alpha box and blend in
+            # YUVA420P — avoids full-frame 4K RGBA conversion and Rec.601 drift.
+            crop_box = None
+            try:
+                from PIL import Image
+                with Image.open(ov.media_path) as image:
+                    box = image.getchannel("A").getbbox() if image.mode == "RGBA" else None
+                    if box and image.size == (width, height):
+                        cx, cy, cr, cb = box
+                        cx, cy = cx & ~1, cy & ~1
+                        cr, cb = min(width, (cr + 1) & ~1), min(height, (cb + 1) & ~1)
+                        if cr > cx and cb > cy:
+                            crop_box = (cx, cy, cr, cb)
+            except Exception:
+                crop_box = None
+            if crop_box is not None:
+                cx, cy, cr, cb = crop_box
+                filters.append(
+                    f"[{ov_input}:v]crop={cr-cx}:{cb-cy}:{cx}:{cy},"
+                    f"scale=out_color_matrix=bt709:out_range=tv,format=yuva420p[ov{i}]"
+                )
+                filters.append(
+                    f"{last}[ov{i}]overlay={cx}:{cy}:format=yuv420:eof_action=repeat:"
+                    f"enable='{window}'{out_label}"
+                )
+                last = f"[v{i}]"
+                continue
         if ov.alpha:
             filters.append(
                 f"[{ov_input}:v]{trim}scale={width}:{height},"
-                f"format=rgba,"
+                f"scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,"
                 f"setpts=PTS-STARTPTS+{ov.position_sec}/TB[ov{i}]"
             )
         else:
             filters.append(
                 f"[{ov_input}:v]{trim}scale={width}:{height},"
+                f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
                 f"setpts=PTS-STARTPTS+{ov.position_sec}/TB[ov{i}]"
             )
         if source_start_frame is not None and source_end_frame is not None:
@@ -147,22 +178,19 @@ def overlay_filter_chain(
             enable = window
         else:
             enable = f'between(t,{ov.position_sec:.3f},{end:.3f})'
+        eof_mode = "repeat" if getattr(ov, "still", False) else "pass"
         filters.append(
-            f"{last}[ov{i}]overlay=0:0:format=auto:eof_action=pass:"
+            f"{last}[ov{i}]overlay=0:0:format=yuv420:eof_action={eof_mode}:"
             f"enable='{enable}'"
             f"{out_label}"
         )
         last = f"[v{i}]"
-    if filters:
-        # Alpha overlays leave the composited frame in rgba (4:4:4), which
-        # libx264 -profile:v high cannot encode (verified with real
-        # HyperFrames ProRes-4444 overlay renders: x264 "high profile
-        # doesn't support 4:4:4" -> rc -22). Rename the last overlay's
-        # output to [vfin] and force 4:2:0 on [vout], which callers map.
+    if filters and needs_rgb_convert:
         filters[-1] = filters[-1].replace("[vout]", "[vfin]", 1)
-        # RGB/alpha composition needs an actual 709 conversion, not only tags.
-        # format=yuv420p alone lets swscale select 601 for small canvases.
         filters.append("[vfin]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[vout]")
+    elif filters:
+        filters[-1] = filters[-1].replace("[vout]", "[vfin]", 1)
+        filters.append("[vfin]format=yuv420p[vout]")
     return filters
 
 
@@ -256,7 +284,7 @@ def build_pipe_commands(
                 "-i", f"pipe:{ov.pipe_fd}",
             ]
         else:
-            if ov.still:
+            if ov.still and not getattr(ov, 'label', '').startswith('caption:'):
                 overlay_inputs += ['-loop', '1', '-framerate', fps, '-t', str(ov.duration_sec)]
             overlay_inputs += ["-i", str(ov.media_path)]
 

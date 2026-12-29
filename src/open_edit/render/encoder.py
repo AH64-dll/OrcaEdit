@@ -245,10 +245,18 @@ def _probe_encoder(vcodec: str, extra: list[str]) -> bool:
     """Return True if ffmpeg can encode a trivial frame with ``vcodec``.
 
     NVENC rejects frames smaller than ~128px, so the probe uses 256x256.
+    Results are cached per ffmpeg binary + codec + args so fresh render worker
+    subprocesses do not burn ~0.7s re-probing NVENC on every job.
     """
     ffmpeg = _ffmpeg()
     if ffmpeg is None:
         return False
+    from open_edit.render.hw_accel import get_cached_probe, set_cached_probe
+
+    cache_key = f"enc:{vcodec}:{' '.join(extra)}"
+    cached = get_cached_probe(ffmpeg, cache_key)
+    if isinstance(cached, bool):
+        return cached
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.04",
@@ -256,10 +264,15 @@ def _probe_encoder(vcodec: str, extra: list[str]) -> bool:
         "-f", "null", "-",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        kwargs: dict = {"capture_output": True, "text": True, "timeout": 15}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(cmd, **kwargs)
     except (subprocess.TimeoutExpired, OSError):
         return False
-    return proc.returncode == 0
+    ok = proc.returncode == 0
+    set_cached_probe(ffmpeg, cache_key, ok)
+    return ok
 
 
 def select_encoder(backend: str | None = None, *, tier: str | None = None,

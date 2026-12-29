@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from open_edit.agent.tools.pyagent_ingest_local import ingest_local
@@ -202,6 +204,8 @@ class Session:
         self.root = None
         self.service = RenderJobService()
         self.job = None
+        self._play_dir = None
+        self._last_preview = None
 
     async def request(self, req: dict) -> dict:
         action = req["action"]
@@ -224,20 +228,58 @@ class Session:
                 )
             state = project_state(path)
             self.root = path
+            self._last_preview = None
             return {"project": state, "message": "Project opened"}
         root = self.root
         if root is None:
             raise ValueError("Open a project first.")
         rev = req.get("revision")
         if action in ("preview", "export"):
-            settings = export_defaults(root)["settings"]
+            defaults = export_defaults(root)
+            if rev != defaults["graph_revision"]:
+                raise GraphRevisionConflict(rev, defaults["graph_revision"])
+            settings = defaults["settings"]
             if action == "preview":
+                if req.get("live") and os.environ.get("ORCA_LIVE", "1") == "1":
+                    from open_edit.render.live_monitor import prepare_monitor
+                    if self._play_dir is None:
+                        self._play_dir = tempfile.TemporaryDirectory(prefix="orca-play-", ignore_cleanup_errors=True)
+                    current, timeline, assets = _project_snapshot(root)
+                    if current != rev:
+                        raise GraphRevisionConflict(rev, current)
+                    # A monitor-only resource failure should leave the full
+                    # compositor available for the same validated revision.
+                    try:
+                        live = prepare_monitor(root, timeline, assets, Path(self._play_dir.name), settings)
+                    except (OSError, ValueError, KeyError, RuntimeError):
+                        live = None
+                    if live and open_store(root).graph_revision() == current:
+                        return {"live": live, "message": "Live preview"}
+                if self._last_preview is not None:
+                    key, path, stamp = self._last_preview
+                    if key == (root, rev) and path.is_file() and path.stat().st_mtime_ns == stamp:
+                        return {"preview": str(path), "message": "Preview ready (cached)"}
+                if os.environ.get("ORCA_SOURCE_PREVIEW", "1") == "1":
+                    from open_edit.render.direct_video import source_preview
+
+                    if self._play_dir is None:
+                        self._play_dir = tempfile.TemporaryDirectory(
+                            prefix="orca-play-", ignore_cleanup_errors=True
+                        )
+                    current, timeline, assets = _project_snapshot(root)
+                    if current != rev:
+                        raise GraphRevisionConflict(rev, current)
+                    path = source_preview(root, timeline, assets, Path(self._play_dir.name))
+                    if path is not None and open_store(root).graph_revision() == rev:
+                        self._last_preview = ((root, rev), path, path.stat().st_mtime_ns)
+                        return {"preview": str(path), "message": "Playing original clip"}
                 # Keep the sequence's aspect ratio and exact frame timebase.
+                # Prefer GPU encoding (with automatic CPU fallback) for fast HD previews.
                 width, height = settings["width"], settings["height"]
-                scale = min(1.0, 800 / max(width, height))
+                scale = min(1.0, 1280 / max(width, height))
                 size = [max(16, 2 * round(d * scale / 2)) for d in (width, height)]
                 params = {
-                    "encoder_backend": "cpu",
+                    "encoder_backend": "gpu",
                     "scale": f"{size[0]}x{size[1]}",
                     "frame_rate_num": settings["fps_num"],
                     "frame_rate_den": settings["fps_den"],
@@ -247,9 +289,11 @@ class Session:
                 settings.update(
                     filename=path.name,
                     folder=str(path.parent),
-                    encoder="cpu",
+                    encoder="cpu" if req.get("cpu") else "auto",
                     quality=req.get("quality", "standard"),
                 )
+                if os.name == "nt" and req.get("cpu") and settings["quality"] == "standard":
+                    settings["speed"] = "fast"
                 params = {
                     "export": capture_export(root, rev, ExportSettings(**settings))
                 }
@@ -293,12 +337,14 @@ class Session:
                     raise ValueError("Export verification failed.")
                 return {
                     "export": job.output_path,
-                    "message": "Verified export saved to " + job.output_path,
+                    "message": f"Verified export ({job.result.get('encoder', 'H.264')}) saved to " + job.output_path,
                 }
             if open_store(root).graph_revision() != job.graph_revision:
                 raise ValueError(
                     "Timeline changed during preview. Refresh and render again."
                 )
+            path = Path(job.output_path)
+            self._last_preview = ((root, job.graph_revision), path, path.stat().st_mtime_ns)
             return {"preview": job.output_path, "message": "Preview ready"}
         if action == "poll":
             inbox = get_edit_proposals(root)
