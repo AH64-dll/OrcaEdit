@@ -60,9 +60,10 @@ def place_sfx(args: dict, project_path: str) -> dict:
 
 
 def _load_sfx_library(path: str | None) -> list[SfxClip]:
-    """Load SFX library from a JSON file; empty list if not provided."""
+    """Load SFX library from a JSON file, or default to Orca's bundled CC0 studio SFX pack."""
     if not path:
-        return []
+        from open_edit.sfx_library import load_builtin_sfx_clips
+        return load_builtin_sfx_clips()
     from open_edit.agent.skills.sfx_placer import SfxClip
     data = json.loads(Path(path).read_text())
     return [SfxClip(**s) for s in data]

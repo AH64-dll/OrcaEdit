@@ -61,6 +61,7 @@ class QueryProjectArgs(BaseModel):
         "describe",
         "inspect_media",
         "list_assets",
+        "list_builtin_sfx",
         "get_pending_notes",
         "get_style_profile",
         "analyze_narrative",

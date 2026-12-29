@@ -11,9 +11,11 @@ from open_edit.agent.tools.pyagent_ingest_local import ingest_local
 from open_edit.desktop import edit
 from open_edit.desktop_studio import studio_request
 from open_edit.integrations.diffusion.graphics import DEFAULT_SOURCE
-from open_edit.kernel.edit_graph_service import open_store
+from open_edit.kernel.edit_graph_service import (
+    initialise_project as _initialise_project,
+    open_store,
+)
 from open_edit.kernel.studio_service import commit_studio
-from open_edit.serve.projects import _initialise_project
 from open_edit.storage.edit_graph import GraphRevisionConflict
 
 

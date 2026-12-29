@@ -361,7 +361,7 @@ fn setup(s: &mut Editor, waker: Waker) {
     let cache = rune::ImageCache::new(waker.clone());
     s.logo = Some(cache.svg(&include_bytes!("../assets/iris.svg")[..], 32., 3.));
     s.frame = Some(cache.svg(
-        &include_bytes!("../../src/open_edit/serve/static/iris-frame.svg")[..],
+        &include_bytes!("../assets/iris-frame.svg")[..],
         1440.,
         1.,
     ));

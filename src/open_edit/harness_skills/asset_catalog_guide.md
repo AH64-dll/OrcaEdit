@@ -7,8 +7,9 @@ description: >-
 
 # Orca Editor — Asset Catalog & Layering
 
-Use `search_assets` (stock) or `open_edit.asset_resolver.AssetResolver` (local `assets/` indexed
-by `open_edit/assets_manifest.json`) instead of scanning folders manually.
+Use `query_project(query="list_assets")` for project CAS assets and
+`query_project(query="search_assets", params={"query": "...", "kind": "video|photo|audio"})`
+for licensed stock instead of scanning folders manually.
 
 ## Naming & Layout
 
@@ -30,12 +31,3 @@ by `open_edit/assets_manifest.json`) instead of scanning folders manually.
 
 - **A1 Dialogue:** −16 to −18 LUFS | **A2 SFX:** −12 to −18 LUFS (UI clicks −22 LUFS) | **A3 Music:** −24 LUFS (duck −6 to −10 dB under dialogue) | **A4 Ambience:** −28 to −32 LUFS. Peak ceiling: **−1.0 dBFS**.
 - **Format:** 48 kHz audio; 1080p/4K video at 24/29.97/30/60 fps; alpha via `yuva420p`/`rgba`/`bgra` or VP9 WebM.
-
-## Programmatic Lookup
-
-```python
-from open_edit.asset_resolver import AssetResolver
-resolver = AssetResolver()
-whoosh = resolver.resolve_by_trigger("scene_transition")
-hit = resolver.resolve(category="sfx", tags=["impact", "explosion"])
-```

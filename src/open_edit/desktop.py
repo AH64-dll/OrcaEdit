@@ -15,7 +15,10 @@ import tempfile
 from pathlib import Path
 
 from open_edit.agent.tools.pyagent_ingest_local import ingest_local
-from open_edit.kernel.edit_graph_service import open_store
+from open_edit.kernel.edit_graph_service import (
+    initialise_project as _initialise_project,
+    open_store,
+)
 from open_edit.kernel.edit_proposals import decide_proposal, get_edit_proposals
 from open_edit.kernel.export_service import (
     ExportSettings,
@@ -27,7 +30,6 @@ from open_edit.kernel.project_guidance import Guidance, read_guidance, save_guid
 from open_edit.kernel.render_jobs import RenderJobService
 from open_edit.kernel.studio_service import commit_studio, save_editing_selection
 from open_edit.mcp.config import host_config
-from open_edit.serve.projects import _initialise_project
 from open_edit.storage.edit_graph import GraphRevisionConflict
 
 

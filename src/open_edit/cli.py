@@ -616,38 +616,6 @@ def cmd_notes(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
-    """Start the review UI, with optional explicitly enabled chat."""
-    try:
-        import uvicorn
-    except ImportError:
-        print(
-            "ERROR: uvicorn is not installed. Run `pip install 'uvicorn[standard]'` "
-            "or reinstall Orca Editor with `pip install -e .`.",
-            file=sys.stderr,
-        )
-        return 1
-
-    # Propagate the token into the environment so the auth middleware
-    # (which reads OPEN_EDIT_TOKEN at request time) picks it up. Optional:
-    # if no token was supplied, auth stays off.
-    if getattr(args, "token", None):
-        os.environ["OPEN_EDIT_TOKEN"] = args.token
-    # MCP-first default: review-only unless --with-agent cleared the flag.
-    os.environ["OPEN_EDIT_REVIEW_ONLY"] = (
-        "1" if getattr(args, "review_only", True) else "0"
-    )
-
-    uvicorn.run(
-        "open_edit.serve.app:app",
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-        log_level=args.log_level,
-    )
-    return 0
-
-
 def cmd_doctor(args: argparse.Namespace) -> int:
     from open_edit.integrations.readiness import readiness
 
@@ -861,67 +829,6 @@ def main(argv: list[str] | None = None) -> int:
     p_notes_dismiss.set_defaults(func=cmd_notes_dismiss)
 
     p_notes.set_defaults(func=cmd_notes)
-
-    # --- chat UI serve (v1.3+) ------------------------------------------
-    p_serve = sub.add_parser(
-        "serve",
-        help="Start the editing and review workspace (uvicorn).",
-        description=(
-            "Start the Orca Editor workspace at / and editing API under /api/. "
-            "Review, graphics and source editing are included. "
-            "Use --with-agent for the optional built-in chat extension."
-        ),
-    )
-    p_serve.add_argument(
-        "--host",
-        default=os.environ.get("OPEN_EDIT_SERVE_HOST", "127.0.0.1"),
-        help="Bind host (default 127.0.0.1, env OPEN_EDIT_SERVE_HOST)",
-    )
-    p_serve.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("OPEN_EDIT_SERVE_PORT", "8000")),
-        help="Bind port (default 8000, env OPEN_EDIT_SERVE_PORT)",
-    )
-    p_serve.add_argument(
-        "--token",
-        default=os.environ.get("OPEN_EDIT_TOKEN"),
-        help=(
-            "Optional bearer token required for remote (non-localhost) "
-            "requests (env OPEN_EDIT_TOKEN). If unset, no auth is required."
-        ),
-    )
-    p_serve.add_argument(
-        "--reload",
-        action="store_true",
-        default=False,
-        help="Enable uvicorn auto-reload (dev mode).",
-    )
-    p_serve.add_argument(
-        "--log-level",
-        default="info",
-        choices=["critical", "error", "warning", "info", "debug", "trace"],
-        help="Uvicorn log level (default info).",
-    )
-    p_serve.add_argument(
-        "--review-only",
-        action="store_true",
-        default=True,
-        help=(
-            "Review studio mode (default): preview UI + timeline without "
-            "built-in LLM chat or provider config (use with external MCP harness)."
-        ),
-    )
-    p_serve.add_argument(
-        "--with-agent",
-        dest="review_only",
-        action="store_false",
-        help=(
-            "Enable built-in agent chat / provider UI (disables review-only). "
-            "Not needed when using Orca Editor as an MCP server."
-        ),
-    )
-    p_serve.set_defaults(func=cmd_serve)
 
     p_mcp = sub.add_parser(
         "mcp",

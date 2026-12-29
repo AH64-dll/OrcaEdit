@@ -41,6 +41,23 @@ def open_store(project_path: Path) -> EditGraphStore:
     return EditGraphStore(db)
 
 
+def initialise_project(path: Path, *, published_path: Path | None = None) -> None:
+    """Create the supported project layout with storage APIs, not a subprocess."""
+    project_dir = path / ".open_edit"
+    for directory in ("assets", "renders", "conversations", "logs", "temp", "inbox"):
+        (project_dir / directory).mkdir(parents=True, exist_ok=True)
+    store = EditGraphStore(project_dir / "edit_graph.db")
+    with store._conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)",
+            ("folder", str(published_path if published_path is not None else path)),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)",
+            ("ingested_count", "0"),
+        )
+
+
 def apply_command(
     project_path: Path,
     command: str,

@@ -1,0 +1,481 @@
+[
+  {
+    "sfx_id": "affirmative-decision-chime",
+    "title": "Affirmative Decision Chime",
+    "file": "affirmative-decision-chime.mp3",
+    "duration_s": 0.169,
+    "bytes": 3818,
+    "kind": "chime",
+    "tags": [
+      "confirm",
+      "approve",
+      "done",
+      "positive"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "confirmation-1",
+    "title": "Confirmation 1",
+    "file": "confirmation-1.mp3",
+    "duration_s": 0.29,
+    "bytes": 5896,
+    "kind": "chime",
+    "tags": [
+      "confirm",
+      "approve",
+      "success",
+      "clean"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "soft-keyboard-click",
+    "title": "Soft Keyboard Click",
+    "file": "soft-keyboard-click.mp3",
+    "duration_s": 0.348,
+    "bytes": 6737,
+    "kind": "click",
+    "tags": [
+      "ui",
+      "key",
+      "press",
+      "subtle"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "soft-ui-tap",
+    "title": "Soft UI Tap",
+    "file": "soft-ui-tap.mp3",
+    "duration_s": 0.227,
+    "bytes": 4639,
+    "kind": "click",
+    "tags": [
+      "ui",
+      "tap",
+      "gentle",
+      "select"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "space-bar-keystroke",
+    "title": "Space Bar Keystroke",
+    "file": "space-bar-keystroke.mp3",
+    "duration_s": 0.271,
+    "bytes": 5427,
+    "kind": "click",
+    "tags": [
+      "ui",
+      "play",
+      "spacebar",
+      "mechanical"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "toggle-3",
+    "title": "Toggle 3",
+    "file": "toggle-3.mp3",
+    "duration_s": 0.113,
+    "bytes": 2964,
+    "kind": "click",
+    "tags": [
+      "ui",
+      "toggle",
+      "switch",
+      "theme"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "ui-submit-click",
+    "title": "UI Submit Click",
+    "file": "ui-submit-click.mp3",
+    "duration_s": 0.276,
+    "bytes": 5479,
+    "kind": "click",
+    "tags": [
+      "ui",
+      "button",
+      "approve",
+      "submit"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "ui-toggle-switch-on",
+    "title": "UI Toggle Switch On",
+    "file": "ui-toggle-switch-on.mp3",
+    "duration_s": 0.162,
+    "bytes": 3507,
+    "kind": "click",
+    "tags": [
+      "ui",
+      "toggle",
+      "enable",
+      "switch"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "olympus-camera-shutter-click",
+    "title": "Olympus Camera Shutter Click",
+    "file": "olympus-camera-shutter-click.mp3",
+    "duration_s": 1.191,
+    "bytes": 20121,
+    "kind": "cut",
+    "tags": [
+      "split",
+      "cut",
+      "splice",
+      "mechanical",
+      "shutter"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "cinematic-braam",
+    "title": "Fast Cinematic Braam Hit",
+    "file": "cinematic-braam.mp3",
+    "duration_s": 2.3,
+    "bytes": 38089,
+    "kind": "impact",
+    "tags": [
+      "hit",
+      "dramatic",
+      "logo",
+      "reveal"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "cinematic-sub-drop",
+    "title": "Cinematic Sub Drop",
+    "file": "cinematic-sub-drop.mp3",
+    "duration_s": 6.0,
+    "bytes": 97015,
+    "kind": "impact",
+    "tags": [
+      "hit",
+      "drop",
+      "title",
+      "reveal",
+      "low"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "deep-bass-thump",
+    "title": "Deep Bass Thump",
+    "file": "deep-bass-thump.mp3",
+    "duration_s": 1.264,
+    "bytes": 21361,
+    "kind": "impact",
+    "tags": [
+      "hit",
+      "thump",
+      "subtle",
+      "endcard"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "distant-bass-boom",
+    "title": "Distant Bass Boom",
+    "file": "distant-bass-boom.mp3",
+    "duration_s": 2.744,
+    "bytes": 45187,
+    "kind": "impact",
+    "tags": [
+      "hit",
+      "deep",
+      "resolve",
+      "boom"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "hit-4",
+    "title": "Hit 4",
+    "file": "hit-4.mp3",
+    "duration_s": 0.189,
+    "bytes": 3877,
+    "kind": "impact",
+    "tags": [
+      "hit",
+      "punch",
+      "accent",
+      "cut"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "muffled-sub-drop",
+    "title": "Muffled Sub Drop",
+    "file": "muffled-sub-drop.mp3",
+    "duration_s": 2.611,
+    "bytes": 42678,
+    "kind": "impact",
+    "tags": [
+      "hit",
+      "sub",
+      "warm",
+      "transition"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "finger-snap",
+    "title": "Clean Finger Snap",
+    "file": "finger-snap.mp3",
+    "duration_s": 0.318,
+    "bytes": 6317,
+    "kind": "pop",
+    "tags": [
+      "accent",
+      "snap",
+      "cut",
+      "beat"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "short-pop",
+    "title": "Pop 1",
+    "file": "short-pop.mp3",
+    "duration_s": 0.129,
+    "bytes": 2961,
+    "kind": "pop",
+    "tags": [
+      "accent",
+      "appear",
+      "badge",
+      "pop"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "accelerating-cinematic-riser",
+    "title": "Accelerating Cinematic Riser",
+    "file": "accelerating-cinematic-riser.mp3",
+    "duration_s": 1.919,
+    "bytes": 31823,
+    "kind": "riser",
+    "tags": [
+      "buildup",
+      "fast",
+      "cinematic"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "airy-shimmer-riser",
+    "title": "Airy Shimmer Riser",
+    "file": "airy-shimmer-riser.mp3",
+    "duration_s": 3.06,
+    "bytes": 50204,
+    "kind": "riser",
+    "tags": [
+      "buildup",
+      "swell",
+      "shimmer",
+      "reveal"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "filtering-build-riser",
+    "title": "Filtering Build Riser",
+    "file": "filtering-build-riser.mp3",
+    "duration_s": 6.931,
+    "bytes": 112065,
+    "kind": "riser",
+    "tags": [
+      "buildup",
+      "clean",
+      "air",
+      "sweep"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "lofi-reverse-riser",
+    "title": "Lo-Fi Reverse Riser",
+    "file": "lofi-reverse-riser.mp3",
+    "duration_s": 2.317,
+    "bytes": 38084,
+    "kind": "riser",
+    "tags": [
+      "buildup",
+      "warm",
+      "reverse"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "reverse-bell-sweep",
+    "title": "Bright Reverse Bell Sweep",
+    "file": "reverse-bell-sweep.mp3",
+    "duration_s": 0.77,
+    "bytes": 13497,
+    "kind": "riser",
+    "tags": [
+      "buildup",
+      "bell",
+      "swell",
+      "resolve"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "air-whoosh",
+    "title": "Air Whoosh",
+    "file": "air-whoosh.mp3",
+    "duration_s": 0.711,
+    "bytes": 12330,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "slide",
+      "clean",
+      "air"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "airy-sweep",
+    "title": "Airy Sweep",
+    "file": "airy-sweep.mp3",
+    "duration_s": 3.156,
+    "bytes": 51450,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "wipe",
+      "theme",
+      "sweep"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "fast-metal-whoosh",
+    "title": "Fast Metal Whoosh",
+    "file": "fast-metal-whoosh.mp3",
+    "duration_s": 0.296,
+    "bytes": 5899,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "sharp",
+      "metallic",
+      "fast"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "glassy-reverse-sweep",
+    "title": "Glassy Reverse Sweep",
+    "file": "glassy-reverse-sweep.mp3",
+    "duration_s": 0.519,
+    "bytes": 9268,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "reverse",
+      "glass",
+      "reveal"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "quick-air-whoosh",
+    "title": "Quick Air Whoosh",
+    "file": "quick-air-whoosh.mp3",
+    "duration_s": 0.322,
+    "bytes": 6192,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "fast",
+      "cut",
+      "swipe"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "reversed-clap-sweep",
+    "title": "Reversed Clap Sweep",
+    "file": "reversed-clap-sweep.mp3",
+    "duration_s": 1.183,
+    "bytes": 20112,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "minimal",
+      "tech",
+      "cut"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "sliding-trailer-whoosh",
+    "title": "Sliding Trailer Whoosh",
+    "file": "sliding-trailer-whoosh.mp3",
+    "duration_s": 1.568,
+    "bytes": 26384,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "cinematic",
+      "motion"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  },
+  {
+    "sfx_id": "swipe-ui-transition",
+    "title": "Swipe UI Transition",
+    "file": "swipe-ui-transition.mp3",
+    "duration_s": 0.88,
+    "bytes": 15027,
+    "kind": "whoosh",
+    "tags": [
+      "transition",
+      "ui",
+      "panel",
+      "swipe"
+    ],
+    "license": "CC0-1.0",
+    "source": "Soundza SoundKit (CC0 1.0 Universal)"
+  }
+]

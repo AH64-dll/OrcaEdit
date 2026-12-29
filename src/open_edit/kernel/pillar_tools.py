@@ -89,7 +89,18 @@ def _stale_revision(exc):
 
 
 def dispatch_query(query: str, params: dict[str, Any], project_path: Path) -> dict[str, Any]:
-    """Dispatch a query to one of the 6 read-only tools."""
+    """Dispatch a query to one of the read-only tools."""
+    if query == 'list_builtin_sfx':
+        from open_edit.sfx_library import list_builtin_sfx
+        try:
+            items = list_builtin_sfx(
+                kind=params.get('kind') if params else None,
+                query=params.get('query') if params else None,
+            )
+            kinds = sorted({str(i.get('kind', '')) for i in list_builtin_sfx() if i.get('kind')})
+            return {'status': 'ok', 'sfx': items, 'count': len(items), 'kinds': kinds}
+        except Exception as exc:
+            return {'status': 'error', 'error': str(exc)}
     if query == 'describe':
         try:
             return describe_capability(**params)

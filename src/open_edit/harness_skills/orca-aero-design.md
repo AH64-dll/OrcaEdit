@@ -9,8 +9,8 @@ description: >-
 
 # Orca Editor — Aero ("Iris") Design Language
 
-Source of truth: `native/src/ui/aero.rs`, `src/open_edit/serve/static/iris.css`,
-`iris-frame.svg`, `native/assets/iris.svg`.
+Source of truth: `native/src/ui/aero.rs`, `native/assets/iris-frame.svg`,
+`native/assets/iris.svg`.
 
 > **Rule:** Fixed title chrome catches light via locally authored SVG reflection
 > (`iris-frame.svg`, zero `backdrop-filter`). Everything below — panels, controls,

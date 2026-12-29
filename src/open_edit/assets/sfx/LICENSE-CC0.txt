@@ -1,0 +1,7 @@
+Built-in Orca Editor Studio SFX Pack — CC0 1.0 Universal (Public Domain)
+
+All 30 bundled sound effects in this directory are sourced from Soundza SoundKit
+(https://github.com/soundza/soundkit) and dedicated to the public domain under
+Creative Commons CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/).
+
+Free for personal, educational, and commercial use with no attribution required.

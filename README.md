@@ -2,7 +2,7 @@
 
 Launch **Orca Editor** from the Linux application menu or run `./Start-Orca-Rune`. To reopen a project directly, use `./Start-Orca-Rune --project "/absolute/path/to/project"`.
 
-The desktop window, controls, timeline and video player use Rune. The editing engine runs locally through private standard input and output. Launching the desktop app opens no web server, browser tab or webview. The original Windows web installer in the source folder is preserved separately. Use the Rune packages in `dist/` for this version.
+The desktop window, controls, timeline and video player use Rune. The editing engine runs locally through private standard input and output. Launching the desktop app opens no web server, browser tab or webview.
 
 ## First edit
 
