@@ -18,6 +18,8 @@ Prefer these guides and `query_project(query="describe")` over reading `open_edi
 | HyperFrames Graphics | [`hyperframes_native.md`](hyperframes_native.md) | Native HTML/CSS/JS overlays & animations |
 | Legacy Remotion | [`remotion_motion.md`](remotion_motion.md) | Porting existing Remotion clips only |
 | Asset Catalog | [`asset_catalog_guide.md`](asset_catalog_guide.md) | Stock/SFX triggers, LUFS targets, blend modes |
+| Aero Design Language | [`orca-aero-design.md`](orca-aero-design.md) | Styling UI, web pages, or media in Orca Aero |
+| Minimal Design Language | [`orca-minimal-design.md`](orca-minimal-design.md) | Styling UI, web pages, or media in Orca Minimal |
 
 ## Loading & Token Discipline
 

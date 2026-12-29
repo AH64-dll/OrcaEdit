@@ -26,6 +26,8 @@ SKILL_FILES: dict[str, str] = {
     "style-memory": "style-memory.md",
     "review-notes": "review-notes.md",
     "asset_catalog_guide": "asset_catalog_guide.md",
+    "orca-aero-design": "orca-aero-design.md",
+    "orca-minimal-design": "orca-minimal-design.md",
     "README": "README.md",
 }
 
@@ -42,6 +44,8 @@ MCP_SKILL_STEMS: tuple[str, ...] = (
     "qc-standards",
     "freeform_and_effects",
     "asset_catalog_guide",
+    "orca-aero-design",
+    "orca-minimal-design",
 )
 
 RESOURCE_URI_PREFIX = "open-edit://skills/"
