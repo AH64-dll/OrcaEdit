@@ -7,8 +7,8 @@ name = "open-edit"
 version = "1.5.0+orca.rune.3"
 description = "Orca native desktop editing engine and MCP server"
 requires-python = ">=3.11.8"
-license = "MIT AND MPL-2.0 AND OFL-1.1"
-license-files = ["LICENSE", "src/open_edit/integrations/diffusion/browser/fonts/OFL.txt", "src/open_edit/integrations/diffusion/worker/vendor/LICENSE"]
+license = "MIT AND MPL-2.0 AND OFL-1.1 AND CC0-1.0"
+license-files = ["LICENSE", "src/open_edit/integrations/diffusion/browser/fonts/OFL.txt", "src/open_edit/integrations/diffusion/worker/vendor/LICENSE", "src/open_edit/assets/sfx/LICENSE-CC0.txt"]
 dependencies = [
     "fastapi>=0.110", "lxml>=5.0", "mcp>=1.30,<2", "numpy>=2,<3",
     "opencv-contrib-python-headless==4.13.0.92", "pillow>=10",

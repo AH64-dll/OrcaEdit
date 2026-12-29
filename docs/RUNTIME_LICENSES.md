@@ -1,7 +1,9 @@
 # Runtime licenses and provenance
 
 The Python package includes OpenEdit's MIT source, vendored Diffusion MPL-2.0
-source with its NOTICE/provenance files, and OpenEdit Sans under OFL-1.1. The wheel
+source with its NOTICE/provenance files, OpenEdit Sans under OFL-1.1, and Orca
+Editor's built-in 30-sound studio SFX pack (`src/open_edit/assets/sfx/`, sourced
+from Soundza SoundKit under Creative Commons CC0 1.0 Universal). The wheel
 ships the corresponding source and license files. No Remotion binary is bundled
 on the default path; optional use retains its separate licensing terms.
 
