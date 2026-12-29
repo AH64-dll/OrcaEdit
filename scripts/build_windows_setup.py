@@ -11,6 +11,7 @@ Needs makensis (NSIS 3) on PATH:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -19,7 +20,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from package_rune_windows import DEFAULT_OUT, ROOT, load_pyproject, sha256_file, verify_bundle_zip
+from package_rune_windows import DEFAULT_OUT, ROOT, clean_commit, load_pyproject, sha256_file, verify_bundle_zip
 
 SCRIPT = ROOT / "scripts/rune_windows/Setup.nsi"
 ICON = ROOT / "native/assets/orca.ico"
@@ -53,6 +54,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="orca-setup-") as folder:
         bundle, built = Path(folder) / "bundle", Path(folder) / out.name
         with zipfile.ZipFile(args.bundle) as archive:
+            if json.loads(archive.read("BUILD.json"))["commit"] != clean_commit():
+                raise RuntimeError("Rebuild the ZIP from the current clean source tree")
             archive.extractall(bundle)
         defines = {
             "VERSION": version, "VERSION_NUMERIC": ".".join(match.groups()), "INSTALL_DIR": install_dir,

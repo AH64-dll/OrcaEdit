@@ -965,7 +965,7 @@ fn desk(s: &Editor) -> El {
     );
     if s.help {
         return root.child(col().gap(14.).padding(14.).scroll(ScrollSpec::default()).grow(1.)
-            .child(title("Orca Editor")).child(hint("Choose + New to create a folder. Use the project selector to reopen one. Changes are saved automatically."))
+            .child(about()).child(hint("Choose + New to create a folder. Use the project selector to reopen one. Changes are saved automatically."))
             .child(hint("Import media, then click a file to append it. Click inside a clip and press S to split. Click Guide & review for instructions and approvals."))
             .child(property("Open / New","Ctrl+O / Ctrl+N")).child(property("Import","Ctrl I")).child(property("Play / pause","Space"))
             .child(property("Step one frame","←  →")).child(property("Undo / Redo","Ctrl+Z / Ctrl+Y"))

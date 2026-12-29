@@ -85,9 +85,17 @@ try {
         $InstallRoot.StartsWith(($ProjectsRoot + '\'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Keep the project root separate from the application directory.' }
     Assert-LocalDirectory $InstallRoot
     Assert-LocalDirectory $ProjectsRoot
+    $Build = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Bundle 'BUILD.json') | ConvertFrom-Json
+    if ($Build.version -ne $Version -or $Build.protocol -ne 2 -or
+        $Build.exeSha256 -ne (Get-FileHash -LiteralPath (Join-Path $Bundle 'OrcaEditor.exe')).Hash -or
+        $Build.wheelSha256 -ne (Get-FileHash -LiteralPath (Join-Path $Bundle "wheels\$WheelName")).Hash) {
+        throw 'Build manifest and package disagree. Extract a matching release.'
+    }
     if (Test-Path -LiteralPath $ReadyFile) {
         $Existing = Get-Content -LiteralPath $ReadyFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($Existing.version -ne $Version -or
+        if ($Existing.version -ne $Version -or $Existing.commit -ne $Build.commit -or
+            $Existing.wheelSha256 -ne $Build.wheelSha256 -or $Existing.exeSha256 -ne $Build.exeSha256 -or
+            (Get-FileHash -LiteralPath (Join-Path $InstallRoot 'OrcaEditor.exe')).Hash -ne $Build.exeSha256 -or
             -not (Test-Path -LiteralPath (Join-Path $InstallRoot '.venv\Scripts\python.exe') -PathType Leaf) -or
             -not (Test-Path -LiteralPath (Join-Path $InstallRoot 'Start-Orca.ps1') -PathType Leaf) -or
             -not (Test-Path -LiteralPath (Join-Path $InstallRoot 'OrcaEditor.exe') -PathType Leaf)) {
@@ -173,7 +181,7 @@ try {
     Checked $Py $StarterArgs
     $Phase = 'installing native GUI and launchers'
     Write-Host '[5/5] Finishing'
-    foreach ($name in 'Start-Orca.ps1','Start-Orca.cmd','Env-Tools.ps1','Uninstall-Orca.ps1','Uninstall-Orca.cmd','OrcaEditor.exe') {
+    foreach ($name in 'Start-Orca.ps1','Start-Orca.cmd','Env-Tools.ps1','Uninstall-Orca.ps1','Uninstall-Orca.cmd','OrcaEditor.exe','BUILD.json') {
         Copy-Item -LiteralPath (Join-Path $Bundle $name) -Destination (Join-Path $InstallRoot $name) -Force
     }
     $meta = @{
@@ -184,6 +192,8 @@ try {
         projectsRoot=$ProjectsRoot
         wheelSha256=$Expected
         exeSha256=$ExpectedExe
+        commit=$Build.commit
+        protocol=$Build.protocol
     }
     $TempReady = $ReadyFile + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     [IO.File]::WriteAllText($TempReady,($meta | ConvertTo-Json))

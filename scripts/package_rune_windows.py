@@ -537,6 +537,7 @@ def verify_bundle_zip(
         "Install-Orca.ps1",
         "LICENSE",
         "MANIFEST.sha256",
+        "BUILD.json",
         "OrcaEditor.exe",
         "Provision-Tools.ps1",
         "START-HERE.md",
@@ -578,6 +579,13 @@ def verify_bundle_zip(
         if forbidden:
             raise RuntimeError(f"Bundle ZIP contains unexpected files: {forbidden}")
 
+        build = json.loads(zf.read("BUILD.json"))
+        if not (build["version"] == expected_version and build["protocol"] == 2
+                and re.fullmatch("[0-9a-f]{40}", build["commit"])
+                and f'Orca/{expected_version}/{build["commit"]}:bridge-2'.encode() in zf.read("OrcaEditor.exe")
+                and hashlib.sha256(zf.read("OrcaEditor.exe")).hexdigest() == build["exeSha256"]
+                and hashlib.sha256(zf.read(f"wheels/{expected_wheel_name}")).hexdigest() == build["wheelSha256"]):
+            raise RuntimeError("Build identity, wheel or executable mismatch")
         # Verify MANIFEST.sha256 exhaustively.
         manifest_lines = zf.read("MANIFEST.sha256").decode("utf-8").splitlines()
         manifest: dict[str, str] = {}
@@ -662,6 +670,14 @@ def verify_bundle_zip(
     }
 
 
+def clean_commit():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise RuntimeError("Release requires a clean source tree")
+    return git("rev-parse", "HEAD")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE, help="Cross-compiled Rune executable")
@@ -694,6 +710,9 @@ def main() -> None:
     rune_rev = parse_rune_pin()
     rune_checkout = find_rune_checkout(rune_rev, args.rune_checkout)
     rune_notices = verify_rune_checkout(rune_checkout, rune_rev)
+    commit = clean_commit()
+    if f"Orca/{version}/{commit}:bridge-2".encode() not in args.exe.read_bytes():
+        raise RuntimeError("Stale or dirty executable. Rebuild with cargo build --locked --release from this commit.")
     pe_info = inspect_pe(args.exe.resolve())
     lock_packages = parse_lock_packages(ROOT / "requirements/windows-cp312-x64.lock")
     verify_reused_scripts()
@@ -772,6 +791,13 @@ def main() -> None:
             )
         )
 
+        if clean_commit() != commit:
+            raise RuntimeError("Source changed during packaging")
+        (stage / "BUILD.json").write_text(json.dumps({
+            "version": version, "commit": commit, "protocol": 2, "rune": rune_rev,
+            "features": ["native-file-dialog", "WGSL monitor", "MCP"],
+            "exeSha256": sha256_file(stage / "OrcaEditor.exe"), "wheelSha256": wheel_info["sha256"],
+        }, indent=2) + "\n", encoding="utf-8")
         # Write MANIFEST.sha256 covering every other staged file.
         manifest_lines = []
         for path in sorted(p for p in stage.rglob("*") if p.is_file()):

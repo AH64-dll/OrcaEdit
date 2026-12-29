@@ -1220,7 +1220,7 @@ wheels = [
 
 [[package]]
 name = "open-edit"
-version = "1.5.0+orca.rune.3"
+version = "1.5.0+orca.rune.4"
 source = { editable = "." }
 dependencies = [
     { name = "arabic-reshaper", marker = "sys_platform == 'win32'" },

@@ -4,6 +4,26 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=assets/orca.ico");
     println!("cargo:rerun-if-changed=assets/orca.rc");
+    let git = |args: &[&str]| Command::new("git").args(args).output().ok()
+        .filter(|r| r.status.success())
+        .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string());
+    for path in ["HEAD", "index"] {
+        if let Some(file) = git(&["rev-parse", "--git-path", path]) {
+            println!("cargo:rerun-if-changed={file}");
+        }
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(file) = git(&["rev-parse", "--git-path", &branch]) {
+            println!("cargo:rerun-if-changed={file}");
+    }
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=../pyproject.toml");
+    let rev = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "development".to_string());
+    let dirty = git(&["status", "--porcelain", "--untracked-files=normal", "--", ".."])
+        .is_some_and(|s| !s.is_empty());
+    let manifest = std::fs::read_to_string("../pyproject.toml").unwrap();
+    let version = manifest.lines().find_map(|s| s.strip_prefix("version = ")).unwrap().trim_matches('"');
+    println!("cargo:rustc-env=ORCA_BUILD=Orca/{version}/{}{}:bridge-2", if dirty { "dirty-" } else { "" }, rev);
     let target = env::var("TARGET").unwrap_or_default();
     if target != "x86_64-pc-windows-gnu" && target != "x86_64-pc-windows-gnullvm" {
         return;

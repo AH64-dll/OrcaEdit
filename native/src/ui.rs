@@ -472,6 +472,19 @@ fn inspector(s: &Editor) -> El {
         ))
         .child(action("ripple", "Ripple delete", editable))
 }
+fn about() -> El {
+    let mut info = col().gap(5.).child(eyebrow("ABOUT ORCA EDITOR")).child(hint(env!("ORCA_BUILD")));
+    static BUILD: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let build = BUILD.get_or_init(|| std::env::current_exe().ok()
+        .and_then(|p| std::fs::read(p.parent()?.join("BUILD.json")).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
+    if build.is_object() {
+        info = info.child(hint(format!("{}\nEXE SHA-256 {}\nWheel SHA-256 {}",
+            build["features"], string(&build["exeSha256"]), string(&build["wheelSha256"]))));
+    }
+    info
+}
+
 fn agent(s: &Editor) -> El {
     let mut body = col().gap(10.);
     if !s.proposal.is_null() {
@@ -549,7 +562,7 @@ fn agent(s: &Editor) -> El {
             s.send(json!({"action":"config","format":key}))
         }));
     }
-    body
+    body.child(about())
 }
 fn guidance(s: &Editor) -> El {
     let mut body = col().gap(9.).child(eyebrow("PROJECT REFERENCE"));
