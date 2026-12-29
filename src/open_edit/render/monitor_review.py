@@ -202,7 +202,7 @@ class MonitorReview:
         info = dict(_key=key,status="ok", query=query,project_id=self.store.project_id,
                     requested_revision=revision,graph_revision=revision,frames=frames, fps=[n,d],
                     start_sec=min(frames)*d/n,end_sec=(max(frames)+1)*d/n,dimensions=[w,h],
-                    quality="Rune monitor",proxy="monitor resolution",fresh=True,bytes=len(data),
+                    quality="Rune monitor",proxy=plan.get("proxy",False),fresh=True,bytes=len(data),
                     pixels=w*h*len(frames) if video else w*h,sha256=sha,audio=audio,
                     mime="video/mp4" if video else "image/png")
         if before:

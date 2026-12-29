@@ -113,24 +113,28 @@ class NotesStore:
 
     def append(self, note: ReviewNote) -> str:
         with open_conn(self.db_path) as con:
-            con.execute(
-                "INSERT INTO notes (note_id, project_id, anchor_type, anchor, text, source, status, created_at, processed_at, commit_token, resulting_op_ids) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    note.note_id,
-                    note.project_id,
-                    note.anchor.anchor_type,
-                    note.anchor.model_dump_json(),
-                    note.text,
-                    note.source.value,
-                    note.status.value,
-                    note.created_at,
-                    note.processed_at,
-                    note.commit_token,
-                    json.dumps(note.resulting_op_ids),
-                ),
-            )
+            self.insert(con,note)
         return note.note_id
+
+    @staticmethod
+    def insert(con,note):
+        con.execute(
+            "INSERT INTO notes (note_id, project_id, anchor_type, anchor, text, source, status, created_at, processed_at, commit_token, resulting_op_ids) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                note.note_id,
+                note.project_id,
+                note.anchor.anchor_type,
+                note.anchor.model_dump_json(),
+                note.text,
+                note.source.value,
+                note.status.value,
+                note.created_at,
+                note.processed_at,
+                note.commit_token,
+                json.dumps(note.resulting_op_ids),
+            ),
+        )
 
     def list_all(self, project_id: str, status: NoteStatus | None = None) -> list[ReviewNote]:
         with open_conn(self.db_path) as con:

@@ -47,6 +47,18 @@ enum Library {
     History,
 }
 #[derive(Default)]
+struct Mark {
+    tool: String,
+    start: Option<f64>,
+    points: Vec<[f64; 3]>,
+    pixels: Vec<(f32, f32)>,
+    animate: bool,
+    voice: bool,
+    recording: bool,
+    object: String,
+    delete_id: String,
+}
+#[derive(Default)]
 struct Guide {
     choices: Value,
     selected: Vec<String>,
@@ -59,17 +71,43 @@ struct Guide {
     filename: String,
 }
 fn remap_cursor(old: &Value, new: &Value, time: f64) -> f64 {
-    let clips = |p: &Value| list(&p["tracks"]).iter().flat_map(|t|list(&t["clips"])).cloned().collect::<Vec<_>>();
+    let clips = |p: &Value| {
+        list(&p["tracks"])
+            .iter()
+            .flat_map(|t| list(&t["clips"]))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let target = clips(new);
-    if let Some(previous) = clips(old).iter().find(|c| number(&c["start"]) <= time && time < number(&c["start"])+number(&c["length"])) {
+    if let Some(previous) = clips(old)
+        .iter()
+        .find(|c| number(&c["start"]) <= time && time < number(&c["start"]) + number(&c["length"]))
+    {
         let source = time - number(&previous["start"]) + number(&previous["source"]);
-        if let Some(current) = target.iter().filter(|c| c["hash"] == previous["hash"] && !string(&c["hash"]).is_empty()
-              && number(&c["source"]) <= source && source < number(&c["source"])+number(&c["length"]))
-              .min_by_key(|c| (c["id"] != previous["id"], ((number(&c["start"])-time).abs()*1000.) as u64)) {
+        if let Some(current) = target
+            .iter()
+            .filter(|c| {
+                c["hash"] == previous["hash"]
+                    && !string(&c["hash"]).is_empty()
+                    && number(&c["source"]) <= source
+                    && source < number(&c["source"]) + number(&c["length"])
+            })
+            .min_by_key(|c| {
+                (
+                    c["id"] != previous["id"],
+                    ((number(&c["start"]) - time).abs() * 1000.) as u64,
+                )
+            })
+        {
             return source - number(&current["source"]) + number(&current["start"]);
         }
-        if let Some(next) = target.iter().filter(|c| number(&c["start"]) >= time)
-            .min_by(|a,b| number(&a["start"]).total_cmp(&number(&b["start"]))) {return number(&next["start"]);}
+        if let Some(next) = target
+            .iter()
+            .filter(|c| number(&c["start"]) >= time)
+            .min_by(|a, b| number(&a["start"]).total_cmp(&number(&b["start"])))
+        {
+            return number(&next["start"]);
+        }
     }
     time.min(number(&new["duration"]))
 }
@@ -91,7 +129,7 @@ struct Editor {
     inverse: Value,
     refresh_monitor: bool,
     prepared: Option<(live::Live, f64, f64)>,
-    remap: Option<(f64, f64)> ,
+    remap: Option<(f64, f64)>,
     guide_rev: Value,
     player: Option<Player>,
     monitor: Option<live::Live>,
@@ -116,6 +154,7 @@ struct Editor {
     library_menu: bool,
     workspace: Workspace,
     note: TextEdit,
+    mark: Mark,
     studio: Value,
     source: TextEdit,
     draft: TextEdit,
@@ -163,12 +202,16 @@ impl Editor {
     }
     fn send(&mut self, mut request: Value) {
         let action = string(&request["action"]).to_string();
-        if !self.rendering.is_empty() && (self.rendering != "export" || matches!(action.as_str(), "new"|"open"|"export"))
-            && !matches!(action.as_str(), "poll"|"cancel"|"disconnect"|"stop") {
+        if !self.rendering.is_empty()
+            && (self.rendering != "export" || matches!(action.as_str(), "new" | "open" | "export"))
+            && !matches!(action.as_str(), "poll" | "cancel" | "disconnect" | "stop")
+        {
             self.fail("Finish or cancel the current render first.");
             return;
         }
-        if self.pending.iter().any(|p| p != "poll") && !matches!(action.as_str(),"disconnect"|"stop") {
+        if self.pending.iter().any(|p| p != "poll")
+            && !matches!(action.as_str(), "disconnect" | "stop")
+        {
             return;
         }
         if action == "preview" {
@@ -261,15 +304,35 @@ impl Editor {
                 return;
             }
             self.fail(e);
-            if action == "poll" || action == "cancel" { self.rendering.clear(); }
+            if action == "poll" || action == "cancel" {
+                self.rendering.clear();
+            }
             self.autoplay = false;
             return;
         }
-        if data["choices"].is_array() { self.guide.choices = data["choices"].take(); }
-        if action == "message" { self.chat.clear(); }
-        if data["inverse"].is_object() { self.inverse = data["inverse"].take(); }
-        if action == "note" {
+        if data["choices"].is_array() {
+            self.guide.choices = data["choices"].take();
+        }
+        if action == "message" {
+            self.chat.clear();
+        }
+        if data["inverse"].is_object() {
+            self.inverse = data["inverse"].take();
+        }
+        if let Some(value) = data["voice"].as_bool() {
+            self.mark.voice = value;
+        }
+        if let Some(value) = data["recording"].as_bool() {
+            self.mark.recording = value;
+        }
+        if let Some(t) = data["transcript"].as_str() {
+            self.note = TextEdit::new(t);
+        }
+        if action == "note" || action == "reply_note" || action == "transcript" {
             self.note.clear();
+            if action == "note" {
+                self.mark = Mark::default();
+            }
         }
         if data["studio"].is_object() {
             self.studio = data["studio"].take();
@@ -300,11 +363,7 @@ impl Editor {
         }
         if let Some(cfg) = data["config"].as_str() {
             tx.copy_then(cfg, |s: &mut Editor, result, _| match result {
-                Ok(()) => {
-                    s.status =
-                        "Agent configuration or watched folder path copied."
-                            .into()
-                }
+                Ok(()) => s.status = "Agent configuration or watched folder path copied.".into(),
                 Err(e) => s.fail(format!("Could not copy configuration. {e:?}")),
             });
         }
@@ -315,12 +374,17 @@ impl Editor {
                 self.inverse = Value::Null;
                 self.prepared = None;
                 self.proposal = Value::Null;
-                self.refresh_monitor = !new && number(&data["project"]["duration"]) > 0. && string(&data["project"]["problem"]).is_empty();
+                self.refresh_monitor = !new
+                    && number(&data["project"]["duration"]) > 0.
+                    && string(&data["project"]["problem"]).is_empty();
                 let mapped = remap_cursor(&self.project, &data["project"], self.cursor);
                 self.remap = self.refresh_monitor.then_some((self.cursor, mapped));
-                if !self.playing { self.cursor = mapped; self.remap = None; }
+                if !self.playing {
+                    self.cursor = mapped;
+                    self.remap = None;
+                }
             }
-            if new || data["offline"]==true || number(&data["project"]["duration"]) <= 0. {
+            if new || data["offline"] == true || number(&data["project"]["duration"]) <= 0. {
                 self.monitor = None;
                 self.player = None;
                 self.playing = false;
@@ -331,6 +395,7 @@ impl Editor {
                 self.refresh_monitor = true;
             }
             if new {
+                self.mark = Mark::default();
                 self.chat.clear();
                 self.agent_mode = "review".into();
                 self.share_media = false;
@@ -371,17 +436,28 @@ impl Editor {
                 let local = &g["guidance"];
                 let defaults = &self.project["defaults"]["guidance"];
                 self.guide.global = TextEdit::new(string(&defaults["memory"]));
-                self.guide.defaults = list(&defaults["skills"]).iter().map(|v|string(v).to_string()).collect();
+                self.guide.defaults = list(&defaults["skills"])
+                    .iter()
+                    .map(|v| string(v).to_string())
+                    .collect();
                 self.guide.private = local["exclude_global"] == true;
-                self.guide.selected = list(&local["skills"]).iter().map(|v|string(v).to_string()).collect();
+                self.guide.selected = list(&local["skills"])
+                    .iter()
+                    .map(|v| string(v).to_string())
+                    .collect();
                 let old = string(&local["skill"]);
-                if !matches!(old,""|"none"|"custom") { self.guide.selected.push(old.into()); }
+                if !matches!(old, "" | "none" | "custom") {
+                    self.guide.selected.push(old.into());
+                }
                 self.guide.custom = TextEdit::new(string(&local["markdown"]));
                 self.guide.filename = string(&local["filename"]).into();
                 self.guide.preview.clear();
                 self.guide.search.clear();
                 for key in &self.guide.defaults {
-                    if !self.guide.private && !list(&local["disabled_skills"]).contains(&json!(key)) && !self.guide.selected.contains(key) {
+                    if !self.guide.private
+                        && !list(&local["disabled_skills"]).contains(&json!(key))
+                        && !self.guide.selected.contains(key)
+                    {
                         self.guide.selected.push(key.clone());
                     }
                 }
@@ -405,9 +481,13 @@ impl Editor {
             self.status = "Inspect the proposed changes before deciding.".into();
         }
         if data["live"].is_object() {
-            if data["preview_revision"] != self.project["revision"] { return; }
+            if data["preview_revision"] != self.project["revision"] {
+                return;
+            }
             let plan = data["live"].take();
-            if let Some(current) = &mut self.monitor && current.reschedule(&plan).unwrap_or(false) {
+            if let Some(current) = &mut self.monitor
+                && current.reschedule(&plan).unwrap_or(false)
+            {
                 self.remap = None;
                 self.autoplay = false;
                 self.status = "Live · updated".into();
@@ -452,11 +532,7 @@ fn setup(s: &mut Editor, waker: Waker) {
         .unwrap_or(false);
     let cache = rune::ImageCache::new(waker.clone());
     s.logo = Some(cache.svg(&include_bytes!("../assets/iris.svg")[..], 32., 3.));
-    s.frame = Some(cache.svg(
-        &include_bytes!("../assets/iris-frame.svg")[..],
-        1440.,
-        1.,
-    ));
+    s.frame = Some(cache.svg(&include_bytes!("../assets/iris-frame.svg")[..], 1440., 1.));
     s.images = Some(cache);
     s.waker = Some(waker.clone());
     s.bridge = Some(Bridge::start(waker));
@@ -511,12 +587,18 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
     }
     if let Some((next, old, new)) = &mut s.prepared {
         tx.wake_after(Duration::from_millis(5));
-        if s.playing { next.follow(*new + s.cursor - *old); }
+        if s.playing {
+            next.follow(*new + s.cursor - *old);
+        }
         match next.tick(0.) {
             Ok(Some(at)) => {
                 let (mut ready, _, _) = s.prepared.take().unwrap();
-                if s.playing { ready.toggle(); }
-                if let Some(player) = s.player.take() { player.pause(); }
+                if s.playing {
+                    ready.toggle();
+                }
+                if let Some(player) = s.player.take() {
+                    player.pause();
+                }
                 s.monitor = Some(ready);
                 s.cursor = at;
                 s.status = "Live · updated".into();
@@ -535,14 +617,21 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
             s.refresh_monitor = false;
             s.act("preview");
         }
-        let interval = Duration::from_millis(if !s.rendering.is_empty() { 120 }
-            else if !s.project["agent"]["mode"].is_null() || s.playing { 35 } else { 180 });
+        let interval = Duration::from_millis(if !s.rendering.is_empty() {
+            120
+        } else if !s.project["agent"]["mode"].is_null() || s.playing {
+            35
+        } else {
+            180
+        });
         if s.pending.is_empty() && s.next_poll.is_none_or(|t| Instant::now() >= t) {
             let pending: Vec<_> = list(&s.project["proposals"])
                 .iter()
                 .map(|p| &p["proposal_id"])
                 .collect();
-            s.send(json!({"action":"poll","pending":pending,"serial":s.project["agent"]["serial"]}));
+            s.send(
+                json!({"action":"poll","pending":pending,"serial":s.project["agent"]["serial"]}),
+            );
             s.next_poll = Some(Instant::now() + interval);
         }
         tx.wake_after(interval);
@@ -552,12 +641,26 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
 
 fn dialog(s: &mut Editor, tx: &mut Tx, action: &'static str) {
     let mut options = FileDialogOptions::default();
-    if matches!(action, "import" | "link" | "replace") {
+    if action == "attach_voice" {
+        options.title = "Attach voice recording (WAV, up to 60 seconds)".into();
+        options
+            .filters
+            .push(("Voice recording".into(), vec!["wav".into()]));
+        tx.open_files(options, |s: &mut Editor, answer, _| match answer {
+            Ok(Some(files)) if files.len() == 1 => {
+                s.send(json!({"action":"attach_voice","path":files[0]}))
+            }
+            Ok(Some(_)) => s.fail("Choose one WAV recording"),
+            Err(e) => s.fail(e.to_string()),
+            _ => (),
+        });
+    } else if matches!(action, "import" | "link" | "replace") {
         options.title = match action {
             "link" => "Link originals without copying",
             "replace" => "Replace selected clip with this file",
             _ => "Copy media into project",
-        }.into();
+        }
+        .into();
         options.filters.push((
             "Media".into(),
             "mp4 mkv mov webm m4v mp3 wav aac flac m4a jpg jpeg png webp"
@@ -566,8 +669,10 @@ fn dialog(s: &mut Editor, tx: &mut Tx, action: &'static str) {
                 .collect(),
         ));
         tx.open_files(options, move |s: &mut Editor, answer, _| match answer {
-            Ok(Some(files)) if action=="replace" && files.len()==1 => s.send(json!({"action":action,"path":files[0],"id":s.selected})),
-            Ok(Some(_)) if action=="replace" => s.fail("Choose one replacement file"),
+            Ok(Some(files)) if action == "replace" && files.len() == 1 => {
+                s.send(json!({"action":action,"path":files[0],"id":s.selected}))
+            }
+            Ok(Some(_)) if action == "replace" => s.fail("Choose one replacement file"),
             Ok(Some(files)) => s.send(json!({"action":action,"paths":files})),
             Err(e) => s.fail(e.to_string()),
             _ => (),

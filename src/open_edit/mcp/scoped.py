@@ -79,7 +79,7 @@ class Profile:
         from open_edit.render.monitor_review import QUERIES
         self.monitor = None
         if state["media"]:
-            self.queries.update(QUERIES)
+            self.queries.update(QUERIES | {"note_audio"})
         if not state["media"]:
             self.queries.discard("inspect_media")
         self.instructions = ("Call query_project(query='agent_context') before planning and before each request. "
@@ -112,7 +112,7 @@ class Profile:
             cards.append(edit)
             cards.append(dict(name="reply", description="Post a text response to the Orca project conversation.",
                               input_schema=dict(type="object", additionalProperties=False, required=["text"],
-                                                properties={"text":{"type":"string"}, "done":{"type":"boolean"}})))
+                                                properties={"text":{"type":"string"}, "done":{"type":"boolean"}, "note_id":{"type":"string"}, "request_id":{"type":"string"}})))
         return cards
 
     async def dispatch(self, name, arguments, root):
@@ -120,7 +120,12 @@ class Profile:
             connection.validate(root, self.token, self.mode)
             if not isinstance(arguments, dict) or root != self.root:
                 raise ValueError("This session is bound to one project")
-            if name == "reply" and self.mode != "read" and not arguments.keys() - {"text", "done"}:
+            if name == "reply" and self.mode != "read" and not arguments.keys() - {"text", "done", "note_id", "request_id"}:
+                if "note_id" in arguments:
+                    from open_edit.kernel.review_threads import change
+                    change(root,dict(action="reply_note",id=arguments["note_id"],text=arguments["text"]),author="agent")
+                    if arguments.get("request_id"):
+                        change(root,dict(action="assign",id=arguments["note_id"],text=arguments["request_id"]),author="agent")
                 return connection.post(root, arguments["text"], done=arguments.get("done",False), token=self.token)
             params = arguments.get("params", {})
             if not isinstance(params, dict) or params.keys() & {"project_id", "project_path"}:
@@ -128,6 +133,13 @@ class Profile:
             if name == "query_project" and arguments.get("query") in self.queries:
                 q = arguments["query"]
                 from open_edit.render.monitor_review import MonitorReview, QUERIES
+                if q == "note_audio":
+                    from open_edit.kernel.review_threads import attachment
+                    import base64,hashlib
+                    data = attachment(root,params["note_id"])
+                    connection.validate(root, self.token, self.mode)
+                    return dict(status="ok",mime="audio/wav",bytes=len(data),sha256=hashlib.sha256(data).hexdigest(),
+                                _monitor_blob=base64.b64encode(data).decode())
                 if q in QUERIES:
                     if self.monitor is None:
                         self.monitor = MonitorReview(root)
@@ -136,6 +148,10 @@ class Profile:
                     return result
                 if q == "agent_context":
                     return connection.context(root, self.token)
+                if q == "get_pending_notes" and not params:
+                    from open_edit.kernel.review_threads import threads
+                    notes = threads(root,pending=True)
+                    return {"status":"ok","notes":notes[:10],"total":len(notes),"remaining_count":max(len(notes)-10,0)}
                 if q == "changes_since":
                     return live_events.since(open_store(root), params["revision"])
                 if q == "edit_guide":

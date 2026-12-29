@@ -455,3 +455,70 @@ async def test_external_original_move_change_and_collect(tmp_path,monkeypatch):
     assert store.path(key)==store._cas_path(key)
     assert not store.get(key).linked
     await s.service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_motion_voice_threads(tmp_path):
+    from open_edit.kernel.review_threads import attachment
+    from open_edit.mcp.scoped import Profile
+    from open_edit.mcp.connection import context
+    s,root,clip = await project(tmp_path)
+    wav=tmp_path/"comment.wav"
+    subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","sine=f=660:d=0.35","-ar","16000",str(wav)],check=True)
+    await s.request(dict(action="attach_voice",path=wav))
+    saved=await s.request(dict(action="note",id=clip["id"],time=1.1,end=1.4,revision=1,
+        text="تابع المتحدث • follow the speaker",tool="motion",points=[[.2,.4,1.1],[.4,.5,1.4]],propose_animation=True))
+    note=saved["project"]["notes"][0]
+    key=note["note_id"]
+    assert note["has_voice"] and attachment(root,key)==wav.read_bytes()
+    assert note["points"][1]["source_sec"]==1.4
+    await s.request(dict(action="split",id=clip["id"],time=1,revision=1))
+    after=await s.request(dict(action="trim in",id=(await s.request({"action":"refresh"}))["project"]["tracks"][0]["clips"][1]["id"],time=1.05,revision=2))
+    item=after["project"]["notes"][0]
+    assert item["current_clip"]!=clip["id"] and item["anchor"]["t_start"]==pytest.approx(1.05)
+    assert item["original_anchor"]["t_start"]==1.1
+    await s.request(dict(action="connect",format="mcp",mode="live",media=True))
+    profile = Profile(root,s._token)
+    assert context(root,s._token)["notes"][0]["propose_animation"]
+    result=await profile.dispatch("query_project",dict(query="note_audio",params={"note_id":key}),root)
+    assert result["mime"]=="audio/wav"
+    await s.request(dict(action="reply_note",id=key,text="أبطأ من فضلك"))
+    assert context(root,s._token)["notes"][0]["replies"][0]["text"]=="أبطأ من فضلك"
+    await s.request(dict(action="resolve",id=key))
+    assert not context(root,s._token)["notes"]
+    await s.request(dict(action="reopen",id=key))
+    assert len(context(root,s._token)["notes"])==1
+    await s.request(dict(action="delete_note",id=key))
+    assert not context(root,s._token)["notes"]
+    with pytest.raises(ValueError):
+        attachment(root,key)
+    assert wav.exists()
+    await s.service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_chat_adapter_uses_scoped_host_and_revokes(tmp_path,monkeypatch):
+    import tomllib
+    from open_edit.mcp import chat_host,connection
+    from open_edit.mcp.server import parse_args
+    from open_edit.mcp.config import host_config
+    from open_edit.mcp.scoped import Profile
+    s=Session()
+    await s.request(dict(action="new",path=tmp_path/"chat"))
+    monkeypatch.setattr(chat_host,"executable",lambda:"codex.exe")
+    await s.request(dict(action="connect",mode="live",format="codex-chat",media=False))
+    token=s._token
+    assert connection.validate(s.root,token)["host"]=="codex-chat"
+    argv=chat_host.command(s.root,token,tmp_path/"answer.txt")
+    config=tomllib.loads("\n".join(argv[i+1] for i,k in enumerate(argv) if k=="-c"))["mcp_servers"]["orca"]
+    args=config["args"]
+    assert parse_args(args[args.index("--project"):]).session==token
+    assert "read-only" in argv and "--no-subagents" in argv
+    fake=json.loads(host_config(s.root,"mcp",session_token="-test"))["mcpServers"]["openedit"]["args"]
+    assert parse_args(fake[fake.index("--project"):]).session=="-test"
+    profile=Profile(s.root,token)
+    assert not {"inspect_media","preview_clip","preview_frame","note_audio"} & profile.queries
+    await s.request(dict(action="stop"))
+    with pytest.raises(PermissionError):
+        connection.validate(s.root,token)
+    await s.service.shutdown()

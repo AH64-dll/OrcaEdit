@@ -255,19 +255,49 @@ fn linked_controls(a: &Value) -> El {
     let id = a["id"].clone();
     let other = id.clone();
     let online = a["online"] == true;
-    col().gap(4.).child(hint(format!("{} · proxy {}", if online {"Linked"} else {"Offline or changed"}, string(&a["proxy"]))))
-        .child(row().gap(4.)
-            .child(btn(&format!("relink-{}",string(&a["id"])),"Relink",None,false,true,move |_, tx|{
-                let id = id.clone();
-                let mut options = FileDialogOptions::default();
-                options.title = "Locate original media".into();
-                tx.open_files(options, move |s:&mut Editor, answer,_|match answer{
-                    Ok(Some(paths)) if paths.len()==1=>s.send(json!({"action":"relink","id":id,"path":paths[0]})),
-                    Ok(Some(_))=>s.fail("Choose one original file"),
-                    Err(e)=>s.fail(e.to_string()),_=>()
-                });
-            }))
-            .child(btn(&format!("collect-{}",string(&a["id"])),"Collect",None,false,online,move |s,_|s.send(json!({"action":"collect","id":other})))))
+    col()
+        .gap(4.)
+        .child(hint(format!(
+            "{} · proxy {}",
+            if online {
+                "Linked"
+            } else {
+                "Offline or changed"
+            },
+            string(&a["proxy"])
+        )))
+        .child(
+            row()
+                .gap(4.)
+                .child(btn(
+                    &format!("relink-{}", string(&a["id"])),
+                    "Relink",
+                    None,
+                    false,
+                    true,
+                    move |_, tx| {
+                        let id = id.clone();
+                        let mut options = FileDialogOptions::default();
+                        options.title = "Locate original media".into();
+                        tx.open_files(options, move |s: &mut Editor, answer, _| match answer {
+                            Ok(Some(paths)) if paths.len() == 1 => {
+                                s.send(json!({"action":"relink","id":id,"path":paths[0]}))
+                            }
+                            Ok(Some(_)) => s.fail("Choose one original file"),
+                            Err(e) => s.fail(e.to_string()),
+                            _ => (),
+                        });
+                    },
+                ))
+                .child(btn(
+                    &format!("collect-{}", string(&a["id"])),
+                    "Collect",
+                    None,
+                    false,
+                    online,
+                    move |s, _| s.send(json!({"action":"collect","id":other})),
+                )),
+        )
 }
 fn media(s: &Editor, w: f32) -> El {
     let assets = list(&s.project["assets"]);
@@ -277,7 +307,9 @@ fn media(s: &Editor, w: f32) -> El {
         .gap(7.)
         .scroll(ScrollSpec::default());
     for a in assets {
-        if a["linked"] == true { items = items.child(linked_controls(a)); }
+        if a["linked"] == true {
+            items = items.child(linked_controls(a));
+        }
         let id = a["id"].clone();
         let info = if a["kind"] == "image" {
             "Image   ·   5s still".into()
@@ -335,8 +367,12 @@ fn media(s: &Editor, w: f32) -> El {
                 .child(space())
                 .child(label(assets.len().to_string(), 12., 500., FAINT)),
         )
-        .child(row().gap(5.).child(picker("link", "Link", &PLUS, true))
-               .child(picker("import", "Copy", &PLUS, false)))
+        .child(
+            row()
+                .gap(5.)
+                .child(picker("link", "Link", &PLUS, true))
+                .child(picker("import", "Copy", &PLUS, false)),
+        )
         .child(items)
         .child(hint("Click a file to append it to the timeline."))
 }
@@ -428,7 +464,7 @@ fn stage(s: &Editor) -> El {
         .grow(1.)
         .padding(10.)
         .gap(6.)
-        .child(screen)
+        .child(drawing(s, screen))
         .child(bar)
 }
 fn property(name: &str, value: impl Into<String>) -> El {
@@ -491,19 +527,350 @@ fn inspector(s: &Editor) -> El {
             editable,
         ))
         .child(action("ripple", "Ripple delete", editable))
-        .child(btn("replace","Replace source…",None,false,editable,|s,tx|dialog(s,tx,"replace")))
+        .child(btn(
+            "replace",
+            "Replace source…",
+            None,
+            false,
+            editable,
+            |s, tx| dialog(s, tx, "replace"),
+        ))
 }
 fn about() -> El {
-    let mut info = col().gap(5.).child(eyebrow("ABOUT ORCA EDITOR")).child(hint(env!("ORCA_BUILD")));
+    let mut info = col()
+        .gap(5.)
+        .child(eyebrow("ABOUT ORCA EDITOR"))
+        .child(hint(env!("ORCA_BUILD")));
     static BUILD: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let build = BUILD.get_or_init(|| std::env::current_exe().ok()
-        .and_then(|p| std::fs::read(p.parent()?.join("BUILD.json")).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
+    let build = BUILD.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::read(p.parent()?.join("BUILD.json")).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    });
     if build.is_object() {
-        info = info.child(hint(format!("{}\nEXE SHA-256 {}\nWheel SHA-256 {}",
-            build["features"], string(&build["exeSha256"]), string(&build["wheelSha256"]))));
+        info = info.child(hint(format!(
+            "{}\nEXE SHA-256 {}\nWheel SHA-256 {}",
+            build["features"],
+            string(&build["exeSha256"]),
+            string(&build["wheelSha256"])
+        )));
     }
     info
+}
+
+fn drawing(s: &Editor, screen: El) -> El {
+    if s.mark.tool.is_empty() || s.panel != Panel::Agent {
+        return screen;
+    }
+    let mut overlay = el()
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .cursor(Cursor::Pointer);
+    if s.mark.tool == "rectangle" && s.mark.pixels.len() > 1 {
+        let (x, y) = s.mark.pixels[0];
+        let (u, v) = s.mark.pixels[1];
+        overlay = overlay.child(
+            el().absolute(x.min(u), y.min(v))
+                .size((x - u).abs(), (y - v).abs())
+                .border(2., c(0xffc454)),
+        );
+    }
+    let mut previous = None;
+    for &(x, y) in &s.mark.pixels {
+        if let Some((u, v)) = previous
+            && s.mark.tool == "arrow"
+        {
+            for i in 1..40 {
+                let f = i as f32 / 40.;
+                overlay = overlay.child(
+                    el().absolute(u + (x - u) * f, y * f + v * (1. - f))
+                        .size(3., 3.)
+                        .fill(c(0xffc454)),
+                );
+            }
+        }
+        previous = Some((x, y));
+        overlay = overlay.child(
+            el().absolute(x - 3., y - 3.)
+                .size(6., 6.)
+                .radius(3.)
+                .fill(c(0xffc454)),
+        );
+    }
+    screen.child(overlay.on_drag(|s: &mut Editor, d: &mut Drag, _| {
+        if d.phase == Phase::Down {
+            s.mark.points.clear();
+            s.mark.pixels.clear();
+            s.mark.start = Some(s.cursor);
+        }
+        let w = number(&s.project["canvas"][0]).max(1.) as f32;
+        let h = number(&s.project["canvas"][1]).max(1.) as f32;
+        let scale = (d.w / w).min(d.h / h).max(0.0001);
+        let x = (d.x - (d.w - w * scale) / 2.) / (w * scale);
+        let y = (d.y - (d.h - h * scale) / 2.) / (h * scale);
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+            return;
+        }
+        let mark = &mut s.mark;
+        if mark.pixels.len() >= 1024 {
+            return;
+        }
+        if mark.tool == "pin"
+            || (matches!(mark.tool.as_str(), "rectangle" | "arrow") && mark.points.len() == 2)
+        {
+            mark.points.pop();
+            mark.pixels.pop();
+        }
+        let at = if mark.tool == "motion" {
+            s.cursor
+        } else {
+            mark.start.unwrap_or(s.cursor)
+        };
+        if mark.tool == "motion" && mark.points.last().is_some_and(|p| p[2] >= at) {
+            mark.points.pop();
+            mark.pixels.pop();
+        }
+        mark.points.push([x as f64, y as f64, at]);
+        mark.pixels.push((d.x, d.y));
+    }))
+}
+
+fn comments(s: &Editor) -> El {
+    let mark = &s.mark;
+    let mut body = col()
+        .gap(7.)
+        .child(eyebrow("FRAME COMMENTS"))
+        .child(hint(format!(
+            "{}  →  {}  ·  {} points",
+            time(mark.start.unwrap_or(s.cursor)),
+            time(s.cursor),
+            mark.points.len()
+        )))
+        .child(
+            text_input(&s.note, type_::BODY.lh(18.))
+                .key("instruction")
+                .label("Comment or transcript")
+                .h(72.)
+                .padding(9.)
+                .return_inserts_newline(true)
+                .radius(5.)
+                .fill(c(BG))
+                .color(c(INK))
+                .on_edit(|s: &mut Editor| &mut s.note),
+        )
+        .child(
+            row()
+                .gap(5.)
+                .child(btn(
+                    "start-range",
+                    "Start here",
+                    None,
+                    mark.start.is_some(),
+                    true,
+                    |s, _| s.mark.start = Some(s.cursor),
+                ))
+                .child(btn(
+                    "clear-drawing",
+                    "Clear marks",
+                    None,
+                    false,
+                    true,
+                    |s, _| {
+                        s.mark.start = None;
+                        s.mark.points.clear();
+                        s.mark.pixels.clear();
+                        s.mark.tool.clear();
+                    },
+                )),
+        );
+    for tools in [
+        [("pin", "Pin"), ("rectangle", "Box"), ("arrow", "Arrow")],
+        [("freehand", "Draw"), ("motion", "Trace"), ("", "Off")],
+    ] {
+        let mut bar = row().gap(4.);
+        for (tool, label) in tools {
+            bar = bar.child(btn(
+                &format!("mark-{label}"),
+                label,
+                None,
+                s.mark.tool == tool,
+                true,
+                move |s, _| {
+                    s.mark.tool = tool.into();
+                    s.mark.points.clear();
+                    s.mark.pixels.clear();
+                    s.mark.start = None;
+                },
+            ));
+        }
+        body = body.child(bar);
+    }
+    if !mark.tool.is_empty() {
+        body=body.child(hint("Drag on the monitor. For a timed path, play the clip and trace the subject. Marks stay out of exports."))
+            .child(btn("propose-motion","Suggest animation",None,mark.animate,true,|s,_|s.mark.animate=!s.mark.animate));
+    }
+    for value in list(&s.project["objects"]) {
+        let id = string(value).to_owned();
+        body = body.child(btn(
+            &format!("target-{id}"),
+            &format!("Follow {}", string(value)),
+            None,
+            mark.object == id,
+            true,
+            move |s, _| {
+                if s.mark.object == id {
+                    s.mark.object.clear();
+                } else {
+                    s.mark.object = id.clone();
+                }
+            },
+        ));
+    }
+    body = body.child(
+        row()
+            .gap(4.)
+            .child(if mark.recording {
+                action("stop_voice", "Stop recording", true)
+            } else {
+                action("record_voice", "Record", true)
+            })
+            .child(btn(
+                "attach_voice",
+                "Attach WAV",
+                None,
+                false,
+                !mark.recording,
+                |s, tx| dialog(s, tx, "attach_voice"),
+            )),
+    );
+    if mark.voice {
+        body = body
+            .child(
+                row()
+                    .gap(3.)
+                    .child(btn("preview-voice", "Listen", None, false, true, |s, _| {
+                        s.send(json!({"action":"play_voice"}))
+                    }))
+                    .child(action("dictate", "Dictate", true))
+                    .child(action("discard_voice", "Clear", true)),
+            )
+            .child(btn(
+                "voice-chat",
+                "Use transcript in chat",
+                None,
+                false,
+                !s.note.text.is_empty(),
+                |s, _| s.chat = TextEdit::new(&s.note.text),
+            ));
+    }
+    body=body.child(btn("save-note","Save frame comment",None,true,!mark.recording,|s,_|{
+        let m=&s.mark;
+        let begin=m.start.unwrap_or(s.cursor);
+        s.send(json!({"action":"note","text":s.note.text,"id":s.selected,"time":begin,"end":s.cursor.max(begin),
+            "points":m.points,"tool":m.tool,"object_id":m.object,"propose_animation":m.animate}));
+    }));
+    for note in list(&s.project["notes"]).iter().rev() {
+        let id = string(&note["note_id"]).to_owned();
+        let at = number(&note["anchor"]["t_start"]);
+        let saved = number(&note["original_anchor"]["t_start"]);
+        let open = note["status"] == "pending";
+        body = body
+            .child(divider())
+            .child(hint(format!(
+                "{}  ·  {}  ·  originally {}",
+                string(&note["status"]),
+                time(at),
+                time(saved)
+            )))
+            .child(title(string(&note["text"])).wrap());
+        if note["needs_review"] == true {
+            body = body.child(hint("Anchor needs review after an edit."));
+        }
+        if !note["request_id"].is_null() {
+            body = body.child(hint(format!("Request {}", string(&note["request_id"]))));
+        }
+        for reply in list(&note["replies"]) {
+            body = body.child(hint(format!(
+                "{}  {}",
+                string(&reply["author"]),
+                string(&reply["text"])
+            )));
+        }
+        let mut actions = row().gap(3.).child(btn(
+            &format!("jump-{id}"),
+            "Go",
+            None,
+            false,
+            true,
+            move |s, _| s.seek(at, false),
+        ));
+        for (action, name) in [
+            ("reply_note", "Reply"),
+            if open {
+                ("resolve", "Resolve")
+            } else {
+                ("reopen", "Reopen")
+            },
+        ] {
+            let key = id.clone();
+            actions = actions.child(btn(
+                &format!("{action}-{id}"),
+                name,
+                None,
+                false,
+                true,
+                move |s, _| s.send(json!({"action":action,"id":key,"text":s.note.text})),
+            ));
+        }
+        body = body.child(actions);
+        if note["has_voice"] == true && open {
+            let key = id.clone();
+            body = body.child(btn(
+                &format!("listen-{id}"),
+                "Listen to recording",
+                None,
+                false,
+                true,
+                move |s, _| s.send(json!({"action":"play_voice","id":key})),
+            ));
+        }
+        let key = id.clone();
+        body = body.child(
+            row()
+                .gap(4.)
+                .child(btn(
+                    &format!("text-{id}"),
+                    "Update text",
+                    None,
+                    false,
+                    !s.note.text.is_empty(),
+                    move |s, _| s.send(json!({"action":"transcript","id":key,"text":s.note.text})),
+                ))
+                .child(btn(
+                    &format!("delete-{id}"),
+                    if mark.delete_id == id {
+                        "Confirm"
+                    } else {
+                        "Delete"
+                    },
+                    None,
+                    false,
+                    true,
+                    move |s, _| {
+                        if s.mark.delete_id == id {
+                            s.send(json!({"action":"delete_note","id":id}));
+                            s.mark.delete_id.clear();
+                        } else {
+                            s.mark.delete_id = id.clone();
+                        }
+                    },
+                )),
+        );
+    }
+    body
 }
 
 fn agent(s: &Editor) -> El {
@@ -551,27 +918,69 @@ fn agent(s: &Editor) -> El {
     }
     let agent = &s.project["agent"];
     let connected = !agent["mode"].is_null();
-    body = body.child(title(string(&s.project["name"])))
-        .child(hint(if connected { format!("{} · {} · {}", string(&agent["host"]), string(&agent["mode"]),
-            if agent["seen"].is_null() {"waiting for host"} else {"context delivered"}) } else {"Disconnected".into()}));
+    body = body
+        .child(title(string(&s.project["name"])))
+        .child(hint(if connected {
+            format!(
+                "{} · {} · {}",
+                string(&agent["host"]),
+                string(&agent["mode"]),
+                if agent["seen"].is_null() {
+                    "waiting for host"
+                } else {
+                    "context delivered"
+                }
+            )
+        } else {
+            "Disconnected".into()
+        }));
     if connected {
-        body = body.child(row().gap(4.).child(action("stop","Stop",true)).child(action("disconnect","Disconnect",true)))
-            .child(hint(format!("Context {} · {}",
-                string(&s.project["context_version"]), if agent["acknowledged"] == s.project["context_version"] {"read"} else {"awaiting read"})));
-        if agent["task"].is_object() { body = body.child(hint(format!("Current request  {}",string(&agent["task"]["text"])))); }
+        body = body
+            .child(
+                row()
+                    .gap(4.)
+                    .child(action("stop", "Stop", true))
+                    .child(action("disconnect", "Disconnect", true)),
+            )
+            .child(hint(if agent["media"] == true {
+                "Media permission on"
+            } else {
+                "Media permission off"
+            }))
+            .child(hint(format!(
+                "Context {} · {}",
+                string(&s.project["context_version"]),
+                if agent["acknowledged"] == s.project["context_version"] {
+                    "read"
+                } else {
+                    "awaiting read"
+                }
+            )));
+        if agent["task"].is_object() {
+            body = body.child(hint(format!(
+                "Current request  {}",
+                string(&agent["task"]["text"])
+            )));
+        }
     }
     for m in list(&agent["messages"]).iter().rev().take(6).rev() {
-        body = body.child(hint(format!("{}   {}", if m["role"]=="user" {"You"} else {"Agent"}, string(&m["text"]))));
+        body = body.child(hint(format!(
+            "{}   {}",
+            if m["role"] == "user" { "You" } else { "Agent" },
+            string(&m["text"])
+        )));
     }
-    if connected && agent["mode"]!="read" {
+    let chat = agent["host"] == "codex-chat";
+    if connected && (chat || agent["mode"] != "read") {
         body = body.child(eyebrow("ASK THE AGENT"))
             .child(text_input(&s.chat,type_::BODY.lh(18.)).key("agent-chat").label("Request").return_inserts_newline(true)
                 .h(77.).padding(8.).radius(5.).fill(c(BG)).color(c(INK)).on_edit(|s:&mut Editor|&mut s.chat))
-            .child(btn("message","Queue with selection",None,true,!s.chat.text.trim().is_empty(),|s,_|
+            .child(btn("message",if chat {"Send to Codex"} else {"Queue with selection"},None,true,!s.chat.text.trim().is_empty(),|s,_|
                 s.send(json!({"action":"message","text":s.chat.text,"time":s.cursor,"id":s.selected}))))
-            .child(hint("External agents read this request on their next agent_context call."));
+             .child(hint(if chat {"Send shares your request, selection and project context with Codex. Media follows your connection setting."}
+                else {"External agents read this request on their next agent_context call."}));
     }
-    body = body.child(eyebrow("REVIEW INBOX"));
+    body = body.child(comments(s)).child(eyebrow("REVIEW INBOX"));
     let inbox = list(&s.project["proposals"]);
     if inbox.is_empty() {
         body = body.child(hint("No proposals waiting."));
@@ -594,42 +1003,96 @@ fn agent(s: &Editor) -> El {
             .child(title(string(&p["label"])).truncate()),
         );
     }
-    body=body.child(action("focus","Share playhead & selection",true)).child(divider())
-        .child(eyebrow("CONNECT AN AGENT")).child(hint("Choose permissions. Copying a new configuration revokes the previous one."));
-    for (key,name) in [("review","Review proposals"), ("live","Live edit"), ("read","Read only")] {
-        body = body.child(btn(key,name,None,s.agent_mode==key,true,move |s,_|s.agent_mode=key.into()));
+    body = body
+        .child(action("focus", "Share playhead & selection", true))
+        .child(divider())
+        .child(eyebrow("CONNECT AN AGENT"))
+        .child(hint(
+            "Choose permissions. Copying a new configuration revokes the previous one.",
+        ));
+    for (key, name) in [
+        ("review", "Review proposals"),
+        ("live", "Live edit"),
+        ("read", "Read only"),
+    ] {
+        body = body.child(btn(
+            key,
+            name,
+            None,
+            s.agent_mode == key,
+            true,
+            move |s, _| s.agent_mode = key.into(),
+        ));
     }
     body = body.child(btn("media-permission", if s.share_media {"✓ Share media with host"}else{"Share media with host"},None,s.share_media,true,|s,_|s.share_media=!s.share_media))
         .child(hint("A connected host may forward media to a remote model. Leave off to share only project data."));
     for (key, name) in [
+        ("codex-chat", "Connect Codex CLI"),
         ("files", "Watch folder · copy path"),
         ("codex", "Copy Codex TOML"),
         ("mcp", "Copy MCP JSON"),
         ("opencode", "Copy OpenCode JSON"),
     ] {
         body = body.child(btn(key, name, None, false, true, move |s, _| {
-            s.send(json!({"action":"connect","format":key,"mode":s.agent_mode,"media":s.share_media}))
+            s.send(
+                json!({"action":"connect","format":key,"mode":s.agent_mode,"media":s.share_media}),
+            )
         }));
     }
     body = body.child(eyebrow("RECENT AGENT EDITS"));
     if s.inverse.is_object() {
         let id = s.inverse["request_id"].clone();
-        body = body.child(hint(if s.inverse["can_revert"] == true {
-            format!("Undo {} · {} later actions checked", string(&id), list(&s.inverse["dependencies"]).len())
-        } else { format!("Conflicts  {}", s.inverse["conflicts"]) }))
-        .child(btn("revert","Apply undo",None,true,s.inverse["can_revert"]==true,move |s,_|s.send(json!({"action":"revert","id":id}))))
-        .child(btn("clear-inverse","Keep edit",None,false,true,|s,_|s.inverse=Value::Null));
+        body = body
+            .child(hint(if s.inverse["can_revert"] == true {
+                format!(
+                    "Undo {} · {} later actions checked",
+                    string(&id),
+                    list(&s.inverse["dependencies"]).len()
+                )
+            } else {
+                format!("Conflicts  {}", s.inverse["conflicts"])
+            }))
+            .child(btn(
+                "revert",
+                "Apply undo",
+                None,
+                true,
+                s.inverse["can_revert"] == true,
+                move |s, _| s.send(json!({"action":"revert","id":id})),
+            ))
+            .child(btn(
+                "clear-inverse",
+                "Keep edit",
+                None,
+                false,
+                true,
+                |s, _| s.inverse = Value::Null,
+            ));
     }
-    for a in list(&s.project["history"]).iter().filter(|a|a["author"]=="ai" && a["state"]=="applied" && a["reverted_by"].is_null()).take(12) {
+    for a in list(&s.project["history"])
+        .iter()
+        .filter(|a| a["author"] == "ai" && a["state"] == "applied" && a["reverted_by"].is_null())
+        .take(12)
+    {
         let id = a["request_id"].clone();
-        body = body.child(hint(string(&a["label"]))).child(btn(&format!("undo-{}",string(&a["action_id"])),"Review undo",None,false,true,
-            move |s,_|s.send(json!({"action":"check_revert","id":id}))));
+        body = body.child(hint(string(&a["label"]))).child(btn(
+            &format!("undo-{}", string(&a["action_id"])),
+            "Review undo",
+            None,
+            false,
+            true,
+            move |s, _| s.send(json!({"action":"check_revert","id":id})),
+        ));
     }
     body.child(about())
 }
 
 fn flip_key(keys: &mut Vec<String>, id: &str) {
-    if keys.iter().any(|k|k==id) {keys.retain(|k| k!=id)} else {keys.push(id.into())}
+    if keys.iter().any(|k| k == id) {
+        keys.retain(|k| k != id)
+    } else {
+        keys.push(id.into())
+    }
 }
 fn guidance(s: &Editor) -> El {
     let g = &s.guide;
@@ -643,18 +1106,61 @@ fn guidance(s: &Editor) -> El {
         }));
     for choice in list(&g.choices) {
         let key = string(&choice["id"]).to_string();
-        if !format!("{} {}",key,string(&choice["label"])).to_lowercase().contains(&g.search.text.to_lowercase()) { continue; }
+        if !format!("{} {}", key, string(&choice["label"]))
+            .to_lowercase()
+            .contains(&g.search.text.to_lowercase())
+        {
+            continue;
+        }
         let local = key.clone();
         let global = key.clone();
         let preview = key.clone();
-        body = body.child(title(&key)).child(hint(format!("{} · bundled · ~{} tokens",string(&choice["label"]),choice["estimate"])))
-            .child(row().gap(3.)
-                .child(btn(&format!("here-{key}"),if g.selected.contains(&key) {"✓ Here"} else {"Here"},None,g.selected.contains(&key),true,
-                    move |s,_|flip_key(&mut s.guide.selected,&local)))
-                .child(btn(&format!("all-{key}"),if g.defaults.contains(&key) {"✓ All"}else{"All"},None,g.defaults.contains(&key),true,
-                    move |s,_|flip_key(&mut s.guide.defaults,&global)))
-                .child(btn(&format!("see-{key}"),"Read",None,false,true,move|s,_|flip_preview(s,&preview))));
-        if key == g.preview {body=body.child(hint(string(&choice["text"])));}
+        body = body
+            .child(title(&key))
+            .child(hint(format!(
+                "{} · bundled · ~{} tokens",
+                string(&choice["label"]),
+                choice["estimate"]
+            )))
+            .child(
+                row()
+                    .gap(3.)
+                    .child(btn(
+                        &format!("here-{key}"),
+                        if g.selected.contains(&key) {
+                            "✓ Here"
+                        } else {
+                            "Here"
+                        },
+                        None,
+                        g.selected.contains(&key),
+                        true,
+                        move |s, _| flip_key(&mut s.guide.selected, &local),
+                    ))
+                    .child(btn(
+                        &format!("all-{key}"),
+                        if g.defaults.contains(&key) {
+                            "✓ All"
+                        } else {
+                            "All"
+                        },
+                        None,
+                        g.defaults.contains(&key),
+                        true,
+                        move |s, _| flip_key(&mut s.guide.defaults, &global),
+                    ))
+                    .child(btn(
+                        &format!("see-{key}"),
+                        "Read",
+                        None,
+                        false,
+                        true,
+                        move |s, _| flip_preview(s, &preview),
+                    )),
+            );
+        if key == g.preview {
+            body = body.child(hint(string(&choice["text"])));
+        }
     }
     body.child(eyebrow("THIS PROJECT"))
         .child(text_input(&s.memory,type_::BODY.lh(19.)).key("memory").label("Project guidance").return_inserts_newline(true)
@@ -676,7 +1182,11 @@ fn guidance(s: &Editor) -> El {
             "skills":s.guide.defaults,"defaults_revision":s.project["defaults"]["revision"]}))))
 }
 fn flip_preview(s: &mut Editor, key: &str) {
-    if s.guide.preview == key { s.guide.preview.clear(); } else { s.guide.preview = key.into(); }
+    if s.guide.preview == key {
+        s.guide.preview.clear();
+    } else {
+        s.guide.preview = key.into();
+    }
 }
 fn export(s: &Editor) -> El {
     col().gap(14.).child(title("Export video")).child(property("Container","MP4"))

@@ -31,6 +31,8 @@ from open_edit.kernel.render_jobs import RenderJobService
 from open_edit.kernel.studio_service import commit_studio, save_editing_selection
 from open_edit.mcp.config import host_config
 from open_edit.mcp import connection
+from open_edit.kernel import review_threads
+from open_edit.voice import Voice
 from open_edit.kernel import project_guidance as guidance
 from open_edit.kernel.request_history import revert_request
 from open_edit.storage.edit_graph import GraphRevisionConflict
@@ -118,6 +120,9 @@ def project_state(root: Path) -> dict:
         "defaults": guidance.read_defaults().model_dump(mode="json"),
         "context_version": guidance.compiled(root)["context_version"],
         "agent": connection.status(root),
+        "notes": review_threads.threads(root,timeline=timeline,project_id=store.project_id),
+        "objects": sorted(timeline.object_tracks),
+        "canvas": [(video and video.width) or 1920,(video and video.height) or 1080],
     }
 
 
@@ -217,9 +222,11 @@ class Session:
         self.job = None
         self._play_dir = None
         self._last_preview = None
+        self.voice = Voice()
         self._reader = None
         self._token = None
         self.inbox = None
+        self.chat_host = None
         self._links = {}
         self._next_check = 0
 
@@ -227,6 +234,9 @@ class Session:
         self._links = {a["id"]:a["online"] for a in state["assets"] if a["linked"]}
 
     def close_inbox(self):
+        if self.chat_host:
+            self.chat_host.stop()
+            self.chat_host = None
         if self.inbox:
             self.inbox.profile.close()
             self.inbox = None
@@ -252,9 +262,11 @@ class Session:
                 )
             state = project_state(path)
             if self.root and self.root != path:
+                self.voice.finish(discard=True)
                 connection.disconnect(self.root)
                 self._token = None
                 self.close_inbox()
+                self._last_preview = None
             if self._reader is not None:
                 self._reader.close()
             import sqlite3
@@ -262,6 +274,9 @@ class Session:
             self.root = path
             self._last_preview = None
             self.remember_links(state)
+            if not self._token and state["agent"].get("host") in ("files","codex-chat") and state["agent"].get("mode"):
+                state["agent"]["mode"] = None
+                state["agent"]["reconnect"] = True
             return {"project": state, "choices": guidance.choices(), "message": "Project opened"}
         root = self.root
         if root is None:
@@ -384,6 +399,8 @@ class Session:
             self._last_preview = ((root, job.graph_revision), path, path.stat().st_mtime_ns)
             return {"preview": job.output_path, "message": "Preview ready"}
         if action == "poll":
+            if self.chat_host and self.chat_host.poll():
+                self.chat_host = None
             if self.inbox:
                 try:
                     await self.inbox.tick()
@@ -424,36 +441,40 @@ class Session:
             if action == "studio_read":
                 return {"studio": result}
             return {"project": project_state(root), "message": result["message"]}
-        if action == "note":
-            from open_edit.storage.notes import (
-                NoteSource,
-                NotesStore,
-                ReviewNote,
-                TimestampAnchor,
-            )
-            from open_edit.storage.paths import ProjectPaths
-
-            text = req["text"].strip()
-            if not text or len(text) > 4000:
-                raise ValueError("Enter an instruction between 1 and 4000 characters.")
-            store = open_store(root)
-            actual = store.graph_revision()
-            if rev != actual:
-                raise GraphRevisionConflict(rev, actual)
-            anchor = TimestampAnchor(t_start=req["time"], t_end=req["time"])
-            notes = NotesStore(ProjectPaths.for_project(root).notes_db_path)
-            notes.append(
-                ReviewNote(
-                    project_id=store.project_id,
-                    anchor=anchor,
-                    text=text,
-                    source=NoteSource.typed,
-                )
-            )
-            return {"message": "Saved instruction for the agent"}
+        if action in ("record_voice","stop_voice","attach_voice","discard_voice","play_voice","dictate"):
+            if action == "record_voice":
+                self.voice.start()
+            elif action == "stop_voice":
+                self.voice.finish()
+            elif action == "attach_voice":
+                self.voice.attach(req["path"])
+            elif action == "discard_voice":
+                self.voice.finish(discard=True)
+            elif action == "play_voice":
+                self.voice.play(review_threads.attachment(root,req["id"]) if req.get("id") else self.voice.data)
+            elif action == "dictate":
+                return {"transcript":self.voice.transcript(),"message":"Review the transcript before saving"}
+            return {"voice":bool(self.voice.data),"recording":self.voice.recording,
+                    "message":"Recording · up to 60 seconds" if self.voice.recording else "Voice note updated"}
+        if action in ("note","reply_note","resolve","reopen","delete_note","assign","transcript"):
+            if action=="note":
+                if self.voice.recording:
+                    raise ValueError("Stop recording before saving")
+                review_threads.save(root,req,self.voice.data)
+                self.voice.data=None
+            else:
+                review_threads.change(root,req)
+            if self.inbox:
+                self.inbox.snapshot()
+            return {"project":project_state(root),"message":"Frame comments updated","voice":bool(self.voice.data)}
         if action == "connect":
+            if req["format"]=="codex-chat":
+                from open_edit.mcp.chat_host import executable
+                executable()
             self.close_inbox()
             self._token = connection.connect(root, req["mode"], req["format"], media=req.get("media", False))
+            if req["format"] == "codex-chat":
+                return {"project":project_state(root),"message":"Codex ready. Send shares your request and project context."}
             if req["format"] == "files":
                 from open_edit.mcp.inbox import Inbox
                 self.inbox = Inbox(root,self._token)
@@ -466,11 +487,19 @@ class Session:
             self._token = None
             return {"project": project_state(root), "message": "Agent access revoked"}
         if action == "message":
+            if self.chat_host:
+                raise ValueError("Wait for the current reply or stop the agent first")
+            state = connection.status(root)
+            if state.get("host")=="codex-chat" and not self._token:
+                raise ValueError("Reconnect Codex before sending")
             save_editing_selection(root, expected_revision=rev, selected_ids=[req["id"]] if req.get("id") else [],
                                    annotation_ids=[], document_id=None, playhead_sec=req["time"])
             connection.post(root, req["text"], time_sec=req["time"], context_version=guidance.compiled(root)["context_version"])
             if self.inbox:
                 self.inbox.snapshot()
+            if state.get("host")=="codex-chat":
+                from open_edit.mcp.chat_host import ChatHost
+                self.chat_host = ChatHost(root,self._token,req["text"])
             return {"project": project_state(root), "message": "Request saved for connected agent"}
         if action in ("check_revert", "revert"):
             result = revert_request(root, expected_revision=rev, request_id=req["id"], preview=action == "check_revert")
@@ -579,6 +608,9 @@ async def serve():
                 data = json.dumps({"error": str(exc)[:2000] or type(exc).__name__})
             print(data, file=output, flush=True)
     finally:
+        if session.root and (session.chat_host or session.inbox):
+            connection.disconnect(session.root)
+        session.voice.finish(discard=True)
         session.close_inbox()
         await session.service.shutdown()
 

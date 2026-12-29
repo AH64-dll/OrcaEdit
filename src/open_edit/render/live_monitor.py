@@ -644,6 +644,7 @@ def prepare_monitor(root, timeline, assets, folder, settings, *, force_live=Fals
         den=d,
         frames=round(timeline.duration_sec * n / d),
         captions=masks,
+        proxy=bool(plan.source_proxy_hits),
         audio=any(
             c.asset_hash in assets and (assets[c.asset_hash].has_audio or assets[c.asset_hash].type == "audio")
             for c in clips

@@ -89,7 +89,7 @@ Use query_project with query preview_frame and params expected_revision, frame f
                 result = await self.profile.dispatch(request["tool"],args,self.root)
                 blob = result.pop("_monitor_blob",None)
                 if blob:
-                    attachment = dst.with_suffix(".png" if result["mime"]=="image/png" else ".mp4")
+                    attachment = dst.with_suffix({"image/png":".png","video/mp4":".mp4","audio/wav":".wav"}[result["mime"]])
                     publish(attachment,base64.b64decode(blob))
                     result["attachment"] = attachment.name
                 if result.get("changed") and result.get("graph_revision"):

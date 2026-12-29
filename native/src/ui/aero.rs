@@ -477,11 +477,19 @@ fn library(s: &Editor) -> El {
                 );
             }
             if !s.project.is_null() {
-                body = body.child(row().gap(6.).child(control("link","Link",Blue,|s,tx|dialog(s,tx,"link")))
-                    .child(control("copy-media","Copy",Glass,|s,tx|dialog(s,tx,"import"))));
+                body = body.child(
+                    row()
+                        .gap(6.)
+                        .child(control("link", "Link", Blue, |s, tx| dialog(s, tx, "link")))
+                        .child(control("copy-media", "Copy", Glass, |s, tx| {
+                            dialog(s, tx, "import")
+                        })),
+                );
             }
             for a in assets {
-                if a["linked"] == true { body = body.child(linked_controls(a)); }
+                if a["linked"] == true {
+                    body = body.child(linked_controls(a));
+                }
                 let id = a["id"].clone();
                 body = body
                     .child(
@@ -711,6 +719,8 @@ fn monitor(s: &Editor, width: f32) -> El {
     let no_media = list(&s.project["assets"]).is_empty();
     let status = if empty {
         "Select a project"
+    } else if s.refresh_monitor || s.prepared.is_some() {
+        "Updating…"
     } else if !s.rendering.is_empty() {
         "Rendering…"
     } else if let Some(live) = &s.monitor {
@@ -809,6 +819,7 @@ fn monitor(s: &Editor, width: f32) -> El {
             );
         }
     }
+    let screen = drawing(s, screen);
     let mut pane = col().grow(1.);
     if !s.full {
         pane = pane.child(
@@ -1025,13 +1036,13 @@ fn desk(s: &Editor) -> El {
         Panel::Guide => inner = inner.child(guidance(s)),
         Panel::Agent => {
             if s.proposal.is_null() {
-                inner=inner.child(label("Guide the edit",19.,620.,WHITE))
-                    .child(hint("Pick a clip or move the playhead, then leave an instruction for your agent."))
-                    .child(caption(format!("Edit instruction   ·   {}",stamp(s.cursor))))
-                    .child(text_input(&s.note,type_::BODY.lh(18.)).key("instruction").label("Edit instruction").h(80.).padding(9.)
-                        .return_inserts_newline(true).radius(3.).border(1.,c(EDGE)).color(c(WHITE)).fill(c(0x191e23)).on_edit(|s:&mut Editor|&mut s.note))
-                    .child(control("save-note","Save instruction",Blue,|s,_|s.send(json!({"action":"note","time":s.cursor,"text":s.note.text}))))
-                    .child(control("guide","Skills & project memory",Glass,|s,_|s.panel=Panel::Guide))
+                inner = inner
+                    .child(control(
+                        "guide",
+                        "Skills & project memory",
+                        Glass,
+                        |s, _| s.panel = Panel::Guide,
+                    ))
                     .child(divider());
             }
             inner = inner.child(agent(s));

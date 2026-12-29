@@ -141,7 +141,10 @@ def build_server(project_path: Path, *, review_first: bool = False, session_toke
         content = [text_content(type="text", text=result_to_json(result))]
         if blob and not failed:
             from mcp.types import ImageContent, EmbeddedResource, BlobResourceContents
-            if result["mime"] == "image/png":
+            if result["mime"] == "audio/wav":
+                from mcp.types import AudioContent
+                content.append(AudioContent(type="audio",data=blob,mimeType="audio/wav"))
+            elif result["mime"] == "image/png":
                 content.append(ImageContent(type="image",data=blob,mimeType="image/png"))
             else:
                 content.append(EmbeddedResource(type="resource", resource=BlobResourceContents(

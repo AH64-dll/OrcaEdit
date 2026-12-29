@@ -38,7 +38,7 @@ def status(root):
 
 
 def connect(root, mode, host, *, media=False):
-    if mode not in MODES or host not in {"mcp", "codex", "opencode", "files", "local"}:
+    if mode not in MODES or host not in {"mcp", "codex", "opencode", "files", "codex-chat"}:
         raise ValueError("Unknown host or permission")
     token = secrets.token_urlsafe(32)
     with open_store(root)._conn() as conn:
@@ -82,6 +82,7 @@ def post(root, text, *, token=None, done=False, time_sec=None, context_version=N
             raise ValueError("Connect your agent first")
         message = dict(role="agent" if token else "user", text=text.strip(), time=time.time(), at=time_sec)
         if not token:
+            state["acknowledged"] = None
             message["context_version"] = context_version
             state["task"] = message
         elif done:
@@ -93,7 +94,7 @@ def post(root, text, *, token=None, done=False, time_sec=None, context_version=N
 
 def context(root, token):
     from open_edit.kernel.studio_service import get_editing_context
-    from open_edit.agent.tools.pyagent_get_pending_notes import get_pending_notes
+    from open_edit.kernel.review_threads import threads
     store = open_store(root)
     result = get_editing_context(root, view="brief")
     from open_edit.kernel.export_service import export_defaults
@@ -101,11 +102,15 @@ def context(root, token):
     if defaults["graph_revision"] != result["graph_revision"]:
         raise ValueError("Timeline changed. Read the context again.")
     settings = defaults["settings"]
+    from open_edit.storage.assets import list_assets_from_disk
+    result["transcript_available"] = any(a.alignment for a in list_assets_from_disk(root))
     result["fps"] = [settings["fps_num"], settings["fps_den"]]
     result["playhead_frame"] = round(result["playhead_sec"] * settings["fps_num"] / settings["fps_den"])
     result.update(compiled(root))
     result["project_id"] = store.project_id
-    result["notes"] = get_pending_notes({"project_id": store.project_id}, str(root)).get("notes", [])
+    notes = threads(root,project_id=store.project_id,pending=True)
+    result["notes"] = sorted(notes,key=lambda item:abs(item["anchor"].get("t_start",0)-result["playhead_sec"]))[:10]
+    result["note_count"] = len(notes)
     with store._conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         state = check(conn, root, token)
@@ -142,7 +147,9 @@ def apply(root, token, params):
     if state.get("acknowledged") != version or params.get("context_version", version) != version:
         raise ValueError("Read query_project(agent_context) before editing. Instructions changed or were not read.")
     def authorize(conn):
-        check(conn, root, token, "live")
+        current = check(conn, root, token, "live")
+        if current.get("acknowledged") != version or current.get("task") != state.get("task"):
+            raise ValueError("The active request changed. Read agent_context again.")
         if conn.execute("SELECT 1 FROM project_meta WHERE key=?", ("live_request:" + key,)).fetchone():
             raise ValueError("Duplicate request ID")
     reset = live_events.guard.set(authorize)
