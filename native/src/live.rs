@@ -1,27 +1,92 @@
-//! Bounded GPU FFmpeg (NV12) and MLT frame/PCM readers. The editor never waits on a media pipe.
-use crate::{list, number, string};
-use rune::native_surface::{ByteFrame, ColorInfo, Format};
-use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat};
+//! Bounded GPU FFmpeg (NV12) and MLT frame/PCM readers with zero-allocation plane
+//! recycling, lazy audio startup, instant forward frame stepping, and WGSL GPU grading.
+use crate::{list, number, shader::GpuPipeline, string};
+use rune::native_surface::{ByteFrame, ColorInfo, Format, PlaneRecycler};
+use rune::{AudioOutput, AudioOutputSpec, El, NativeSurface, SampleFormat};
 use serde_json::Value;
 use std::{
     io::Read,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-struct Reader {
+const MAX_POOLED_FRAMES: usize = 12;
+const MAX_INSTANT_STEP_FRAMES: u64 = 4;
+
+/// Zero-allocation `[plane0, plane1]` pool shared between the video reader thread and
+/// Rune's `NativeSurface` GPU uploader via `PlaneRecycler`.
+struct FramePool {
+    p0_len: usize,
+    p1_len: usize,
+    free: Mutex<Vec<[Vec<u8>; 2]>>,
+}
+
+impl FramePool {
+    fn new(p0_len: usize, p1_len: usize) -> Arc<Self> {
+        Arc::new(Self {
+            p0_len,
+            p1_len,
+            free: Mutex::new(Vec::with_capacity(MAX_POOLED_FRAMES)),
+        })
+    }
+
+    fn acquire(&self) -> [Vec<u8>; 2] {
+        if let Ok(mut guard) = self.free.lock()
+            && let Some(mut planes) = guard.pop()
+        {
+            planes[0].resize(self.p0_len, 0);
+            planes[1].resize(self.p1_len, 0);
+            return planes;
+        }
+        [vec![0u8; self.p0_len], vec![0u8; self.p1_len]]
+    }
+
+    fn return_planes(&self, planes: [Vec<u8>; 2]) {
+        if planes[0].capacity() < self.p0_len || planes[1].capacity() < self.p1_len {
+            return;
+        }
+        if let Ok(mut guard) = self.free.lock()
+            && guard.len() < MAX_POOLED_FRAMES
+        {
+            guard.push(planes);
+        }
+    }
+}
+
+impl PlaneRecycler for FramePool {
+    fn recycle(&self, planes: [Vec<u8>; 2]) {
+        self.return_planes(planes);
+    }
+}
+
+fn read_exact_or_eof(pipe: &mut impl Read, buf: &mut [u8]) -> usize {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match pipe.read(&mut buf[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    filled
+}
+
+struct VideoReader {
     child: Child,
-    rx: Receiver<Vec<u8>>,
+    rx: Receiver<[Vec<u8>; 2]>,
+    pool: Arc<FramePool>,
     nv12: bool,
     captions_baked: bool,
 }
 
-impl Reader {
-    fn open(p: &Value, start: u64, frames: u64, fps: f64, audio: bool) -> Result<Self, String> {
+impl VideoReader {
+    fn open(p: &Value, start: u64, frames: u64, fps: f64) -> Result<Self, String> {
         let (w, h) = (number(&p["width"]) as usize, number(&p["height"]) as usize);
-        let use_ffmpeg = !audio && p["ffmpeg_live"].is_object();
+        let use_ffmpeg = p["ffmpeg_live"].is_object();
         let (mut cmd, nv12, captions_baked) = if use_ffmpeg {
             let live = &p["ffmpeg_live"];
             let bin = string(&live["bin"]);
@@ -54,54 +119,26 @@ impl Reader {
             let baked = live["captions_baked"] == true;
             (c, is_nv12, baked)
         } else {
-            let mut c = Command::new(string(&p["melt"]));
-            if let Some(dir) = std::path::Path::new(string(&p["melt"])).parent() {
-                c.env("MLT_REPOSITORY_DENY", "libmltladspa:libmltopenfx")
-                    .env("MLT_REPOSITORY", dir.join("lib/mlt"))
-                    .env("MLT_DATA", dir.join("share/mlt"))
-                    .env("MLT_PROFILES_PATH", dir.join("share/mlt/profiles"))
-                    .env("QT_PLUGIN_PATH", dir.join("lib/qt6"));
-            }
+            let mut c = melt_command(p, start);
             c.args([
-                "-silent",
-                string(&p["scene"]),
-                &format!("in={start}"),
-                "-consumer",
-                "avformat:pipe:",
-            ]);
-            if audio {
-                c.args([
-                    "f=s16le",
-                    "acodec=pcm_s16le",
-                    "video_off=1",
-                    "channels=2",
-                    "frequency=48000",
-                ]);
-            } else {
-                c.args([
-                    "f=rawvideo",
-                    "vcodec=rawvideo",
-                    "pix_fmt=bgra",
-                    "audio_off=1",
-                    "progressive=1",
-                    "colorspace=709",
-                    "color_range=tv",
-                    "sample_aspect_num=1",
-                    "sample_aspect_den=1",
-                ])
-                .arg(format!("s={w}x{h}"))
-                .arg(format!("display_aspect_num={w}"))
-                .arg(format!("display_aspect_den={h}"))
-                .arg(format!("frame_rate_num={}", p["num"]))
-                .arg(format!("frame_rate_den={}", p["den"]));
-            }
+                "f=rawvideo",
+                "vcodec=rawvideo",
+                "pix_fmt=bgra",
+                "audio_off=1",
+                "progressive=1",
+                "colorspace=709",
+                "color_range=tv",
+                "sample_aspect_num=1",
+                "sample_aspect_den=1",
+            ])
+            .arg(format!("s={w}x{h}"))
+            .arg(format!("display_aspect_num={w}"))
+            .arg(format!("display_aspect_den={h}"))
+            .arg(format!("frame_rate_num={}", p["num"]))
+            .arg(format!("frame_rate_den={}", p["den"]));
             (c, false, false)
         };
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
+        hide_window(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -109,31 +146,26 @@ impl Reader {
             .spawn()
             .map_err(|e| e.to_string())?;
         let mut pipe = child.stdout.take().ok_or("Missing monitor pipe")?;
-        let (tx, rx) = mpsc::sync_channel(if audio { 24 } else { 8 });
-        let size = if audio {
-            1920
-        } else if nv12 {
-            w * h * 3 / 2
-        } else {
-            w * h * 4
-        };
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (p0_len, p1_len) = if nv12 { (w * h, w * h / 2) } else { (w * h * 4, 0) };
+        let pool = FramePool::new(p0_len, p1_len);
+        let reader_pool = pool.clone();
         thread::spawn(move || {
             loop {
-                let mut bytes = vec![0u8; size];
-                let mut filled = 0;
-                while filled < size {
-                    match pipe.read(&mut bytes[filled..]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => filled += n,
-                    }
-                }
-                if filled < size && (!audio || filled < 4) {
+                let mut planes = reader_pool.acquire();
+                let n0 = read_exact_or_eof(&mut pipe, &mut planes[0]);
+                if n0 < p0_len {
+                    reader_pool.return_planes(planes);
                     break;
                 }
-                if audio {
-                    bytes.truncate(filled / 4 * 4);
+                if p1_len > 0 {
+                    let n1 = read_exact_or_eof(&mut pipe, &mut planes[1]);
+                    if n1 < p1_len {
+                        reader_pool.return_planes(planes);
+                        break;
+                    }
                 }
-                if tx.send(bytes).is_err() || filled < size {
+                if tx.send(planes).is_err() {
                     break;
                 }
             }
@@ -141,21 +173,133 @@ impl Reader {
         Ok(Self {
             child,
             rx,
+            pool,
             nv12,
             captions_baked,
         })
     }
 }
-impl Drop for Reader {
+
+impl Drop for VideoReader {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
+struct AudioReader {
+    child: Child,
+    rx: Receiver<Vec<u8>>,
+}
+
+impl AudioReader {
+    fn open(p: &Value, start: u64, frames: u64, fps: f64) -> Result<Self, String> {
+        let mut cmd = if p["ffmpeg_audio"].is_object() {
+            let au = &p["ffmpeg_audio"];
+            let bin = string(&au["bin"]);
+            let seek_mode = string(&au["seek_mode"]);
+            let base_in_sec = number(&au["base_in_sec"]);
+            let start_sec = start as f64 / fps;
+            let rem_sec = (frames.saturating_sub(start).max(1) as f64) / fps;
+            let mut c = Command::new(bin);
+            for arg in list(&au["args_before"]) {
+                c.arg(string(arg));
+            }
+            if seek_mode == "input" {
+                let seek_sec = base_in_sec + start_sec;
+                if seek_sec > 1e-6 {
+                    c.args(["-ss", &format!("{seek_sec:.6}")]);
+                }
+            }
+            let start_sec_str = format!("{start_sec:.6}");
+            let rem_sec_str = format!("{rem_sec:.6}");
+            for arg in list(&au["args_after"]) {
+                let raw = string(arg);
+                if raw == "__ORCA_REMAINING_SEC__" {
+                    c.arg(&rem_sec_str);
+                } else if raw.contains("__ORCA_START_SEC__") {
+                    c.arg(raw.replace("__ORCA_START_SEC__", &start_sec_str));
+                } else {
+                    c.arg(raw);
+                }
+            }
+            c
+        } else {
+            let mut c = melt_command(p, start);
+            c.args([
+                "f=s16le",
+                "acodec=pcm_s16le",
+                "video_off=1",
+                "channels=2",
+                "frequency=48000",
+            ]);
+            c
+        };
+        hide_window(&mut cmd);
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut pipe = child.stdout.take().ok_or("Missing monitor audio pipe")?;
+        let (tx, rx) = mpsc::sync_channel(24);
+        thread::spawn(move || {
+            loop {
+                let mut bytes = vec![0u8; 1920];
+                let filled = read_exact_or_eof(&mut pipe, &mut bytes);
+                if filled < 4 {
+                    break;
+                }
+                bytes.truncate(filled / 4 * 4);
+                if tx.send(bytes).is_err() || filled < 1920 {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, rx })
+    }
+}
+
+impl Drop for AudioReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn melt_command(p: &Value, start: u64) -> Command {
+    let mut c = Command::new(string(&p["melt"]));
+    if let Some(dir) = std::path::Path::new(string(&p["melt"])).parent() {
+        c.env("MLT_REPOSITORY_DENY", "libmltladspa:libmltopenfx")
+            .env("MLT_REPOSITORY", dir.join("lib/mlt"))
+            .env("MLT_DATA", dir.join("share/mlt"))
+            .env("MLT_PROFILES_PATH", dir.join("share/mlt/profiles"))
+            .env("QT_PLUGIN_PATH", dir.join("lib/qt6"));
+    }
+    c.args([
+        "-silent",
+        string(&p["scene"]),
+        &format!("in={start}"),
+        "-consumer",
+        "avformat:pipe:",
+    ]);
+    c
+}
+
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 struct Playback {
-    video: Reader,
-    sound: Option<Reader>,
+    video: VideoReader,
+    sound: Option<AudioReader>,
     output: Option<AudioOutput>,
     finished: bool,
     pushed: u64,
@@ -164,12 +308,47 @@ struct Playback {
     offset: f64,
     start: u64,
     next: u64,
+    paused_target: u64,
     last_progress: Instant,
     last_time: f64,
 }
 
+impl Playback {
+    fn ensure_audio(&mut self, plan: &Value, frames: u64, fps: f64) -> Result<(), String> {
+        if self.sound.is_some() || plan["audio"] != true {
+            return Ok(());
+        }
+        let anchor = self.next.saturating_sub(1).max(self.start);
+        self.start = anchor;
+        self.offset = 0.0;
+        self.last_time = 0.0;
+        self.since = None;
+        self.pushed = 0;
+        self.finished = false;
+        self.started = Instant::now();
+        self.last_progress = Instant::now();
+        let sound = AudioReader::open(plan, anchor, frames, fps)?;
+        let spec = AudioOutputSpec::new(SampleFormat::I16, 48000, 2);
+        let output = AudioOutput::open(spec).map_err(|e| format!("{e:?}"))?;
+        self.sound = Some(sound);
+        self.output = Some(output);
+        Ok(())
+    }
+
+    fn drop_audio(&mut self) {
+        self.sound = None;
+        self.output = None;
+        self.since = None;
+        self.offset = 0.0;
+        self.last_time = 0.0;
+        self.pushed = 0;
+        self.finished = false;
+    }
+}
+
 pub struct Live {
     pub surface: NativeSurface,
+    gpu: GpuPipeline,
     plan: Value,
     state: Option<Playback>,
     seek_at: Instant,
@@ -243,8 +422,11 @@ impl Live {
     pub fn new(plan: Value, at: f64, play: bool) -> Self {
         let fps = number(&plan["num"]) / number(&plan["den"]);
         let frames = number(&plan["frames"]) as u64;
+        let captions_baked = plan["ffmpeg_live"]["captions_baked"] == true;
+        let gpu = GpuPipeline::from_plan(&plan, captions_baked);
         Self {
             surface: NativeSurface::new(),
+            gpu,
             plan,
             state: None,
             seek_at: Instant::now(),
@@ -257,13 +439,45 @@ impl Live {
             ended: false,
         }
     }
+
+    /// Renders the live video surface with GPU WGSL color grading & caption overlays attached.
+    pub fn view(&self) -> El {
+        self.gpu.wrap_surface(&self.surface)
+    }
+
+    /// True if GPU NV12 streaming or WGSL GPU shaders are active on this monitor.
+    pub fn gpu_accelerated(&self) -> bool {
+        self.gpu.is_active() || self.plan["ffmpeg_live"].is_object()
+    }
+
     pub fn seek(&mut self, time: f64, fast: bool) {
         self.ended = false;
-        self.state = None;
         self.playing = false;
-        self.start = ((time * self.fps).round() as u64).min(self.frames.saturating_sub(1));
+        let target = ((time * self.fps).round() as u64).min(self.frames.saturating_sub(1));
+        // Instant forward frame-step: when paused with an already-hot video reader,
+        // drain 1..=4 buffered frames without killing and respawning FFmpeg.
+        if !fast
+            && let Some(s) = &mut self.state
+            && s.next > s.start
+        {
+            let current = s.next.saturating_sub(1);
+            if target == current {
+                s.paused_target = target;
+                return;
+            }
+            if target > current && target <= current + MAX_INSTANT_STEP_FRAMES {
+                s.drop_audio();
+                s.paused_target = target;
+                s.started = Instant::now();
+                self.start = target;
+                return;
+            }
+        }
+        self.state = None;
+        self.start = target;
         self.seek_at = Instant::now() + Duration::from_millis(if fast { 60 } else { 0 });
     }
+
     pub fn toggle(&mut self) {
         self.ended = false;
         if self.playing {
@@ -274,40 +488,31 @@ impl Live {
                 if let Some(ts) = s.since.take() {
                     s.offset += ts.elapsed().as_secs_f64();
                 }
+                s.paused_target = s.next.saturating_sub(1).max(s.start);
             }
         } else if let Some(s) = &mut self.state {
+            if s.sound.is_none() {
+                s.start = s.next.saturating_sub(1).max(s.start);
+                s.offset = 0.0;
+                s.last_time = 0.0;
+                s.since = None;
+            }
             s.last_progress = Instant::now();
             s.started = Instant::now();
         }
         self.playing = !self.playing;
     }
+
     pub fn tick(&mut self, volume: f32) -> Result<Option<f64>, String> {
         if self.state.is_none() {
             if Instant::now() < self.seek_at {
                 return Ok(None);
             }
-            let video = Reader::open(&self.plan, self.start, self.frames, self.fps, false)?;
-            let sound = if self.plan["audio"] == true {
-                Some(Reader::open(
-                    &self.plan,
-                    self.start,
-                    self.frames,
-                    self.fps,
-                    true,
-                )?)
-            } else {
-                None
-            };
-            let output = if sound.is_some() {
-                let spec = AudioOutputSpec::new(SampleFormat::I16, 48000, 2);
-                Some(AudioOutput::open(spec).map_err(|e| format!("{e:?}"))?)
-            } else {
-                None
-            };
-            self.state = Some(Playback {
+            let video = VideoReader::open(&self.plan, self.start, self.frames, self.fps)?;
+            let mut playback = Playback {
                 video,
-                sound,
-                output,
+                sound: None,
+                output: None,
                 finished: false,
                 pushed: 0,
                 started: Instant::now(),
@@ -315,13 +520,24 @@ impl Live {
                 offset: 0.,
                 start: self.start,
                 next: self.start,
+                paused_target: self.start,
                 last_progress: Instant::now(),
                 last_time: 0.,
-            });
+            };
+            // Lazy audio: only open audio reader/device when actively playing.
+            if self.playing {
+                playback.ensure_audio(&self.plan, self.frames, self.fps)?;
+            }
+            self.state = Some(playback);
         }
         let s = self.state.as_mut().unwrap();
+        if self.playing {
+            s.ensure_audio(&self.plan, self.frames, self.fps)?;
+        }
         let mut buffered = true;
-        if let (Some(out), Some(audio)) = (&s.output, &s.sound) {
+        if self.playing
+            && let (Some(out), Some(audio)) = (&s.output, &s.sound)
+        {
             out.set_volume(volume);
             while !s.finished
                 && out.free_bytes() >= 1920
@@ -360,58 +576,69 @@ impl Live {
             s.last_progress = Instant::now();
         }
         s.last_time = elapsed;
-        let target =
-            (s.start + (elapsed * self.fps).floor() as u64).min(self.frames.saturating_sub(1));
-        let mut latest = None;
+        let target = if self.playing {
+            (s.start + (elapsed * self.fps).floor() as u64).min(self.frames.saturating_sub(1))
+        } else {
+            s.paused_target.min(self.frames.saturating_sub(1))
+        };
+        let mut latest: Option<[Vec<u8>; 2]> = None;
         while s.next <= target {
             match s.video.rx.try_recv() {
                 Ok(buf) => {
-                    latest = Some(buf);
+                    if let Some(prev) = latest.replace(buf) {
+                        s.video.pool.return_planes(prev);
+                    }
                     s.next += 1;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err("Video pipe ended early".into()),
             }
         }
-        if let Some(mut bytes) = latest {
+        if let Some(mut planes) = latest {
             let frame_idx = s.next - 1;
             let w = number(&self.plan["width"]) as usize;
             let h = number(&self.plan["height"]) as usize;
             self.generation += 1;
+            let _ = self.gpu.sync_frame(&self.plan, frame_idx)?;
             if s.video.nv12 {
-                // Captions and overlays are already composited in GPU/YUV space.
                 sync_active_layers(&self.plan, &mut self.layers, frame_idx);
-                let y_len = w * h;
-                let uv = bytes.split_off(y_len);
-                self.surface.push_bytes(
+                self.surface.push_bytes_with_recycler(
                     ByteFrame {
                         width: w as u32,
                         height: h as u32,
                         format: Format::Nv12Video,
                         color: ColorInfo::default(),
-                        planes: [bytes, uv],
+                        planes,
                     },
                     self.generation,
+                    s.video.pool.clone(),
                 )?;
             } else {
-                if !s.video.captions_baked {
-                    paint(&self.plan, &mut self.layers, frame_idx, &mut bytes)?;
+                if !s.video.captions_baked && !self.gpu.handles_captions() {
+                    paint(&self.plan, &mut self.layers, frame_idx, &mut planes[0])?;
                 } else {
                     sync_active_layers(&self.plan, &mut self.layers, frame_idx);
                 }
-                self.surface.push_bytes(
+                self.surface.push_bytes_with_recycler(
                     ByteFrame {
                         width: w as u32,
                         height: h as u32,
                         format: Format::Bgrx,
                         color: ColorInfo::default(),
-                        planes: [bytes, Vec::new()],
+                        planes,
                     },
                     self.generation,
+                    s.video.pool.clone(),
                 )?;
             }
         }
-        if s.next == s.start || !buffered {
+        if s.next <= target && !self.playing {
+            if s.started.elapsed() > Duration::from_secs(6) {
+                return Err(format!("Preview timeout, frame {}", s.next));
+            }
+            return Ok(None);
+        }
+        if s.next == s.start || (self.playing && !buffered) {
             if s.started.elapsed() > Duration::from_secs(6) {
                 return Err(format!(
                     "Preview timeout, frame {} audio {}",
@@ -427,7 +654,11 @@ impl Live {
             s.since = Some(Instant::now());
             s.last_progress = Instant::now();
         }
-        let time = s.start as f64 / self.fps + elapsed;
+        let time = if self.playing {
+            s.start as f64 / self.fps + elapsed
+        } else {
+            s.next.saturating_sub(1) as f64 / self.fps
+        };
         let duration = self.frames as f64 / self.fps;
         if self.playing && s.next >= self.frames && time >= duration - 0.002 {
             self.playing = false;
@@ -441,14 +672,35 @@ impl Live {
         }
         Ok(Some(time))
     }
+
     pub fn needs_tick(&self) -> bool {
-        !self.ended && (self.playing || self.state.as_ref().is_none_or(|s| s.next == s.start))
+        !self.ended
+            && (self.playing
+                || self
+                    .state
+                    .as_ref()
+                    .is_none_or(|s| s.next <= s.paused_target))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_pool_recycles_without_reallocating() {
+        let pool = FramePool::new(1024, 512);
+        let planes = pool.acquire();
+        let p0_ptr = planes[0].as_ptr();
+        let p1_ptr = planes[1].as_ptr();
+        pool.recycle(planes);
+        let reused = pool.acquire();
+        assert_eq!(reused[0].as_ptr(), p0_ptr);
+        assert_eq!(reused[1].as_ptr(), p1_ptr);
+        assert_eq!(reused[0].len(), 1024);
+        assert_eq!(reused[1].len(), 512);
+    }
+
     #[test]
     #[ignore = "requires ORCA_LIVE_FIXTURE and the local Windows media runtime"]
     fn stream_timeline() {
@@ -484,6 +736,14 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!live.layers.is_empty() && !live.needs_tick());
+        // Instant forward frame-step while paused!
+        let step_start = Instant::now();
+        live.seek(1.5 + 1.0 / live.fps, false);
+        while live.needs_tick() && step_start.elapsed().as_secs() < 2 {
+            live.tick(0.).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(step_start.elapsed() < Duration::from_millis(200));
         live.toggle();
         assert!(live.playing);
         live.toggle();

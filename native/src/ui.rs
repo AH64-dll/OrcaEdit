@@ -328,8 +328,10 @@ fn stage(s: &Editor) -> El {
         .clip_rounded(8.)
         .center()
         .gap(10.);
-    if let Some(live)=&s.monitor {
-        screen=screen.native_surface(&live.surface,SurfaceFit::Fit).on_press(|s:&mut Editor|s.toggle());
+    if let Some(live) = &s.monitor {
+        screen = screen
+            .child(live.view())
+            .on_press(|s: &mut Editor| s.toggle());
     } else if let Some(player) = &s.player {
         screen = screen
             .video(player, SurfaceFit::Fit)

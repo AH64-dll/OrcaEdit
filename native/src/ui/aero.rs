@@ -708,8 +708,12 @@ fn monitor(s: &Editor, width: f32) -> El {
         "Select a project"
     } else if !s.rendering.is_empty() {
         "Rendering…"
-    } else if s.monitor.is_some() {
-        "Live"
+    } else if let Some(live) = &s.monitor {
+        if live.gpu_accelerated() {
+            "Live GPU"
+        } else {
+            "Live"
+        }
     } else if s.player.is_some() {
         "Up to date"
     } else if s.duration() > 0. {
@@ -724,8 +728,10 @@ fn monitor(s: &Editor, width: f32) -> El {
         .gap(7.)
         .fill(c(0x0b1118))
         .border(1., c(0x353940));
-    if let Some(live)=&s.monitor {
-        screen=screen.native_surface(&live.surface,SurfaceFit::Fit).on_press(|s:&mut Editor|s.toggle());
+    if let Some(live) = &s.monitor {
+        screen = screen
+            .child(live.view())
+            .on_press(|s: &mut Editor| s.toggle());
     } else if let Some(p) = &s.player {
         screen = screen
             .fill(c(0x0b0c0e))

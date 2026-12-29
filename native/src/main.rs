@@ -3,6 +3,7 @@
 
 mod bridge;
 mod live;
+mod shader;
 mod ui;
 
 use bridge::Bridge;

@@ -1,25 +1,27 @@
 """Prepare a high-resolution GPU live stream (with MLT fallback) for Rune's monitor.
 
-Supports single-track and multi-track timelines, video effects (brightness,
-contrast, saturation, color_grade, curves, colorbalance), visual transitions,
-studio graphics, Remotion overlays, and captions at up to 1080p NV12 directly
-via GPU-accelerated FFmpeg, while keeping MLT XML for audio playback and as an
-automatic fallback for MLT-only effects.
+Supports single-track and multi-track timelines, GPU WGSL color grading
+(brightness, contrast, saturation, color_grade, colorbalance), GPU caption
+compositing, visual transitions, studio graphics, Remotion overlays, and fast
+direct FFmpeg PCM audio streaming — keeping MLT XML intact as an automatic
+fallback for MLT-only effects.
 """
 from __future__ import annotations
 
 import hashlib
 import math
 import os
-from fractions import Fraction
 from pathlib import Path
 import shutil
+from typing import Any
 
 from PIL import Image
 
 from open_edit.render.direct_video import (
     _build_overlay_graph,
+    _plan_direct_audio,
     _plan_direct_segments,
+    _video_effects,
 )
 from open_edit.render.emitter import EmitterConfig, emit_timeline
 from open_edit.render.hw_accel import resolve_gpu_ffmpeg
@@ -27,24 +29,283 @@ from open_edit.render.profiles import RenderProfile
 from open_edit.render.timeline_plan import build_render_plan
 from open_edit.storage.assets import AssetStore
 
+_GPU_SHADER_EFFECTS = frozenset({
+    "brightness",
+    "contrast",
+    "saturation",
+    "color_grade",
+    "grade_colorbalance",
+    "colorbalance",
+})
 
-def _build_ffmpeg_live_plan(plan, profile: RenderProfile) -> dict | None:
-    """Build a GPU-accelerated FFmpeg live video streaming descriptor (NV12)."""
-    if os.environ.get("ORCA_LIVE_FFMPEG", "1").strip().lower() in {"0", "false", "no"}:
+_MAX_GPU_CAPTIONS = 4
+
+
+def _default_grade() -> dict[str, float]:
+    return {
+        "brightness": 1.0,
+        "contrast": 1.0,
+        "gamma": 1.0,
+        "saturation": 1.0,
+        "rs": 0.0,
+        "gs": 0.0,
+        "bs": 0.0,
+        "rm": 0.0,
+        "gm": 0.0,
+        "bm": 0.0,
+        "rh": 0.0,
+        "gh": 0.0,
+        "bh": 0.0,
+    }
+
+
+def _grade_is_identity(g: dict[str, float]) -> bool:
+    return (
+        abs(g["brightness"] - 1.0) <= 1e-5
+        and abs(g["contrast"] - 1.0) <= 1e-5
+        and abs(g["gamma"] - 1.0) <= 1e-5
+        and abs(g["saturation"] - 1.0) <= 1e-5
+        and all(
+            abs(g[k]) <= 1e-5
+            for k in ("rs", "gs", "bs", "rm", "gm", "bm", "rh", "gh", "bh")
+        )
+    )
+
+
+def _extract_gpu_grade(effects: list[Any]) -> dict[str, float] | None:
+    """Convert supported non-keyframed color effects to GPU shader uniforms.
+
+    Returns ``None`` if any effect requires CPU FFmpeg filters (e.g. curves)
+    so exact filter ordering is preserved without partial splitting.
+    """
+    grade = _default_grade()
+    for eff in effects:
+        etype = getattr(eff, "effect_type", "")
+        if etype not in _GPU_SHADER_EFFECTS:
+            return None
+        params = getattr(eff, "params", None) or {}
+        if etype == "brightness":
+            level = float(params.get("value", params.get("level", 1.0)))
+            if not math.isfinite(level) or level < 0.0 or level > 4.0:
+                return None
+            grade["brightness"] *= level
+        elif etype == "contrast":
+            val = float(params.get("value", params.get("contrast", 1.0)))
+            if not math.isfinite(val):
+                return None
+            grade["contrast"] *= val
+        elif etype == "saturation":
+            val = float(params.get("value", params.get("saturation", 1.0)))
+            if not math.isfinite(val):
+                return None
+            grade["saturation"] *= val
+        elif etype == "color_grade":
+            c = float(params.get("contrast", 1.0))
+            g = float(params.get("gamma", 1.0))
+            s = float(params.get("saturation", 1.0))
+            if not all(math.isfinite(v) for v in (c, g, s)):
+                return None
+            grade["contrast"] *= c
+            grade["gamma"] *= g
+            grade["saturation"] *= s
+        elif etype in ("grade_colorbalance", "colorbalance"):
+            for k in ("rs", "gs", "bs", "rm", "gm", "bm", "rh", "gh", "bh"):
+                if k in params:
+                    val = float(params[k])
+                    if not math.isfinite(val):
+                        return None
+                    grade[k] = max(-1.0, min(1.0, grade[k] + val))
+    return grade
+
+
+def _plan_gpu_grades(timeline, fps) -> tuple[list[dict[str, Any]], bool]:
+    """Extract per-frame-span GPU color grades if all clip+track VFX are GPU-safe.
+
+    Returns ``(spans, all_offloaded)``. When ``all_offloaded`` is True, FFmpeg
+    can skip CPU color filters and stay on pure NVDEC -> scale_cuda -> NV12.
+    """
+    if os.environ.get("ORCA_LIVE_GPU_SHADER", "1").strip().lower() in {"0", "false", "no"}:
+        return [], False
+    videos = [t for t in timeline.tracks if t.kind == "video" and t.clips and not t.hidden]
+    if len(videos) != 1:
+        return [], False
+    track = videos[0]
+    track_vfx = _video_effects(track.effects)
+    if track_vfx is None:
+        return [], False
+    track_grade = _extract_gpu_grade(track_vfx)
+    if track_grade is None:
+        return [], False
+
+    fps_f = float(fps)
+    spans: list[dict[str, Any]] = []
+    visible_clips = [c for c in sorted(track.clips, key=lambda x: x.position_sec) if not c.hidden]
+    for clip in visible_clips:
+        clip_vfx = _video_effects(clip.effects)
+        if clip_vfx is None:
+            return [], False
+        combined = _extract_gpu_grade([*clip_vfx, *track_vfx])
+        if combined is None:
+            return [], False
+        if _grade_is_identity(combined):
+            continue
+        start_f = round(clip.position_sec * fps_f)
+        end_f = round((clip.position_sec + (clip.out_point_sec - clip.in_point_sec)) * fps_f)
+        if end_f <= start_f:
+            continue
+        span = {"first": start_f, "end": end_f, **combined}
+        if (
+            spans
+            and spans[-1]["end"] == start_f
+            and all(abs(spans[-1][k] - span[k]) <= 1e-5 for k in combined)
+        ):
+            spans[-1]["end"] = end_f
+        else:
+            spans.append(span)
+    return spans, True
+
+
+def _max_overlapping_captions(masks: list[dict[str, Any]]) -> int:
+    events: list[tuple[int, int]] = []
+    for m in masks:
+        events.append((int(m["first"]), 1))
+        events.append((int(m["end"]), -1))
+    events.sort(key=lambda e: (e[0], e[1]))
+    cur = peak = 0
+    for _, delta in events:
+        cur += delta
+        if cur > peak:
+            peak = cur
+    return peak
+
+
+def _build_ffmpeg_audio_plan(plan, fps, total_frames: int, ffmpeg_bin: str) -> dict | None:
+    """Build a fast direct FFmpeg PCM s16le 48kHz stereo audio streaming plan."""
+    if os.environ.get("ORCA_LIVE_FFMPEG_AUDIO", "1").strip().lower() in {"0", "false", "no"}:
         return None
+    direct_audio = _plan_direct_audio(plan.melt_timeline, plan.asset_paths, fps, total_frames)
+    if not direct_audio or not direct_audio.get("has_audio"):
+        return None
+
+    tracks = direct_audio["tracks"]
+    total_dur = float(direct_audio["total_dur"])
+
+    # Fast single-clip seekable audio: -ss before -i for instant <50ms play start!
+    if len(tracks) == 1 and len(tracks[0]) == 1 and tracks[0][0]["kind"] == "clip":
+        piece = tracks[0][0]
+        # Keep fades accurate by only using input -ss when no afade filters are attached.
+        has_fade = any(f.startswith("afade=") for f in piece["filters"])
+        if not has_fade:
+            args_before = ["-nostdin", "-loglevel", "error"]
+            args_after: list[str] = ["-i", piece["path"], "-vn"]
+            if piece["filters"]:
+                args_after += ["-af", ",".join(piece["filters"])]
+            args_after += [
+                "-t", "__ORCA_REMAINING_SEC__",
+                "-ar", "48000", "-ac", "2",
+                "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+            ]
+            return {
+                "bin": ffmpeg_bin,
+                "seek_mode": "input",
+                "base_in_sec": float(piece["in_sec"]),
+                "args_before": args_before,
+                "args_after": args_after,
+            }
+
+    # General multi-clip / multi-track audio graph trimmed at timeline __ORCA_START_SEC__.
+    args_before = ["-nostdin", "-loglevel", "error"]
+    args_after = []
+    filters: list[str] = []
+    input_idx = 0
+    track_labels: list[str] = []
+    for ti, pieces in enumerate(tracks):
+        piece_labels: list[str] = []
+        for pi, piece in enumerate(pieces):
+            plabel = f"[at{ti}p{pi}]"
+            if piece["kind"] == "silence":
+                filters.append(
+                    f"anullsrc=r=48000:cl=stereo:d={piece['dur']:.9f},"
+                    f"atrim=duration={piece['dur']:.9f},asetpts=PTS-STARTPTS{plabel}"
+                )
+            else:
+                if piece["in_sec"] > 0:
+                    args_after += ["-ss", f"{piece['in_sec']:.9f}"]
+                args_after += ["-i", piece["path"]]
+                ain = input_idx
+                input_idx += 1
+                achain = [
+                    f"atrim=duration={piece['dur']:.9f}",
+                    "asetpts=PTS-STARTPTS",
+                    "aresample=48000:async=1:first_pts=0",
+                    "aformat=sample_rates=48000:channel_layouts=stereo",
+                    *piece["filters"],
+                ]
+                filters.append(f"[{ain}:a:0]{','.join(achain)}{plabel}")
+            piece_labels.append(plabel)
+        tlabel = f"[atrk{ti}]"
+        if len(piece_labels) == 1:
+            filters.append(f"{piece_labels[0]}anull{tlabel}")
+        else:
+            filters.append(f"{''.join(piece_labels)}concat=n={len(piece_labels)}:v=0:a=1{tlabel}")
+        track_labels.append(tlabel)
+
+    if len(track_labels) == 1:
+        mixed = track_labels[0]
+    else:
+        filters.append(
+            f"{''.join(track_labels)}amix=inputs={len(track_labels)}:duration=longest:normalize=0[amixout]"
+        )
+        mixed = "[amixout]"
+    filters.append(
+        f"{mixed}atrim=start=__ORCA_START_SEC__:end={total_dur:.6f},asetpts=PTS-STARTPTS[liveaudio]"
+    )
+    return {
+        "bin": ffmpeg_bin,
+        "seek_mode": "trim",
+        "base_in_sec": 0.0,
+        "args_before": args_before,
+        "args_after": args_after + [
+            "-filter_complex", ";".join(filters),
+            "-map", "[liveaudio]",
+            "-vn", "-ar", "48000", "-ac", "2",
+            "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+        ],
+    }
+
+
+def _build_ffmpeg_live_plan(
+    plan,
+    profile: RenderProfile,
+    *,
+    gpu_grades_offloaded: bool = False,
+    gpu_captions_offloaded: bool = False,
+) -> tuple[dict | None, dict | None]:
+    """Build GPU-accelerated FFmpeg live video (NV12) + audio (PCM) descriptors."""
+    if os.environ.get("ORCA_LIVE_FFMPEG", "1").strip().lower() in {"0", "false", "no"}:
+        return None, None
     planned = _plan_direct_segments(plan.melt_timeline, plan.asset_paths, profile)
     if not planned:
-        return None
+        return None, None
     segments, track_filters, fps, total_frames, _clip_count = planned
     ffmpeg_bin, caps = resolve_gpu_ffmpeg()
     if not ffmpeg_bin:
-        return None
+        return None, None
+
+    # When Rust's WGSL GPU shader handles all video color effects, strip them
+    # from FFmpeg so NVDEC -> scale_cuda -> NV12 stays 100% hardware-accelerated!
+    if gpu_grades_offloaded:
+        track_filters = []
+        segments = [
+            {**s, "filters": []} if s["kind"] == "clip" else s
+            for s in segments
+        ]
 
     w, h = profile.width, profile.height
     fps_str = f"{fps.numerator}/{fps.denominator}" if fps.denominator != 1 else str(fps.numerator)
     use_nvdec = bool(caps.get("cuda_decode"))
     has_any_vfx = bool(track_filters) or any(s["kind"] == "clip" and s["filters"] for s in segments)
-    overlays = list(plan.overlay_clips or [])
+    overlays = [] if gpu_captions_offloaded else list(plan.overlay_clips or [])
 
     # Single-clip seekable mode: insert -ss before -i for instant <150ms seek!
     single_seekable = (
@@ -91,7 +352,6 @@ def _build_ffmpeg_live_plan(plan, profile: RenderProfile) -> dict | None:
         input_idx += 1
 
         if single_seekable:
-            # live.rs substitutes __ORCA_SEEK_SEC__ with (base_in_sec + start/fps)
             if use_nvdec and info["cuda_ok"]:
                 args_before += ["-hwaccel", "cuda"]
                 if can_cuda_scale:
@@ -180,11 +440,10 @@ def _build_ffmpeg_live_plan(plan, profile: RenderProfile) -> dict | None:
             cuda_pipeline=can_cuda_overlay,
         )
         if not ov_built:
-            return None
+            return None, None
         ov_inputs, ov_filters, stayed_cuda = ov_built
         args_after.extend(ov_inputs)
         if single_seekable:
-            # Adjust enable='gte(n,F)*lt(n,E)' to account for input -ss offset!
             ov_filters = [
                 f.replace("gte(n,", "gte(n+__ORCA_START_FRAME__,").replace("lt(n,", "lt(n+__ORCA_START_FRAME__,")
                 for f in ov_filters
@@ -197,6 +456,8 @@ def _build_ffmpeg_live_plan(plan, profile: RenderProfile) -> dict | None:
         captions_baked = True
     else:
         last_label = base_label
+
+    ffmpeg_audio = _build_ffmpeg_audio_plan(plan, fps, total_frames, ffmpeg_bin)
 
     if single_seekable:
         if last_label != "[liveout]":
@@ -216,7 +477,7 @@ def _build_ffmpeg_live_plan(plan, profile: RenderProfile) -> dict | None:
             "args_after": args_after + ["-filter_complex", ";".join(filters)] + extra_tail,
             "pix_fmt": "nv12",
             "captions_baked": captions_baked,
-        }
+        }, ffmpeg_audio
 
     # Multi-segment / multi-track mode: trim at timeline frame boundary.
     filters.append(
@@ -236,7 +497,7 @@ def _build_ffmpeg_live_plan(plan, profile: RenderProfile) -> dict | None:
         ],
         "pix_fmt": "nv12",
         "captions_baked": captions_baked,
-    }
+    }, ffmpeg_audio
 
 
 def prepare_monitor(root, timeline, assets, folder, settings):
@@ -292,13 +553,58 @@ def prepare_monitor(root, timeline, assets, folder, settings):
     if not melt:
         return None
 
-    # Try GPU-accelerated FFmpeg live streaming first (supports multitrack,
-    # transitions, graphics, Remotion, effects, and high-res NV12 output!).
-    ffmpeg_live = _build_ffmpeg_live_plan(plan, profile)
+    def _build_masks(overlay_clips):
+        out = []
+        for overlay in overlay_clips:
+            if not (overlay.still and overlay.label.startswith("caption:")):
+                continue
+            with Image.open(overlay.media_path) as im:
+                rgba = im.convert("RGBA")
+                box = rgba.getchannel("A").getbbox()
+                if not box:
+                    continue
+                pixels = rgba.crop(box).tobytes("raw", "BGRA")
+            path = folder / (hashlib.sha256(pixels).hexdigest() + ".bgra")
+            if not path.exists():
+                path.write_bytes(pixels)
+            out.append(dict(
+                path=str(path), box=box,
+                first=math.ceil(overlay.position_sec * n / d - 1e-8),
+                end=math.ceil((overlay.position_sec + overlay.duration_sec) * n / d - 1e-8),
+            ))
+        return out
+
+    masks = _build_masks(plan.overlay_clips)
+    only_static_captions = bool(plan.overlay_clips) and all(
+        o.still and o.label.startswith("caption:") for o in plan.overlay_clips
+    )
+    gpu_captions_offloaded = (
+        only_static_captions
+        and len(masks) == len(plan.overlay_clips)
+        and _max_overlapping_captions(masks) <= _MAX_GPU_CAPTIONS
+        and os.environ.get("ORCA_LIVE_GPU_SHADER", "1").strip().lower() not in {"0", "false", "no"}
+    )
+
+    can_offload_grade = (not plan.overlay_clips) or gpu_captions_offloaded
+    if can_offload_grade:
+        gpu_grades, gpu_grades_offloaded = _plan_gpu_grades(plan.melt_timeline, fps_val)
+    else:
+        gpu_grades, gpu_grades_offloaded = [], False
+
+    # Try GPU-accelerated FFmpeg live streaming first (supports NVDEC + scale_cuda,
+    # WGSL GPU grading, GPU caption compositing, multitrack, graphics, and fast PCM audio!).
+    ffmpeg_live, ffmpeg_audio = _build_ffmpeg_live_plan(
+        plan,
+        profile,
+        gpu_grades_offloaded=gpu_grades_offloaded,
+        gpu_captions_offloaded=gpu_captions_offloaded,
+    )
 
     # If FFmpeg live streaming isn't available, fall back to MLT live monitor
     # (restricted to single-track + captions and capped at 640px for CPU speed).
     if ffmpeg_live is None:
+        gpu_grades = []
+        ffmpeg_audio = None
         if (
             len(video) != 1
             or timeline.overlays
@@ -316,6 +622,7 @@ def prepare_monitor(root, timeline, assets, folder, settings):
                 timeline, [], AssetStore(root / ".open_edit/assets"), "proxy",
                 frame_profile=profile,
             )
+            masks = _build_masks(plan.overlay_clips)
 
     xml = emit_timeline(
         plan.melt_timeline, EmitterConfig(profile=profile.model_dump()),
@@ -324,25 +631,6 @@ def prepare_monitor(root, timeline, assets, folder, settings):
     scene = folder / (hashlib.sha256(xml.encode()).hexdigest() + ".mlt")
     if not scene.exists():
         scene.write_text(xml, encoding="utf8")
-
-    masks = []
-    for overlay in plan.overlay_clips:
-        if not (overlay.still and overlay.label.startswith("caption:")):
-            continue
-        with Image.open(overlay.media_path) as im:
-            rgba = im.convert("RGBA")
-            box = rgba.getchannel("A").getbbox()
-            if not box:
-                continue
-            pixels = rgba.crop(box).tobytes("raw", "BGRA")
-        path = folder / (hashlib.sha256(pixels).hexdigest() + ".bgra")
-        if not path.exists():
-            path.write_bytes(pixels)
-        masks.append(dict(
-            path=str(path), box=box,
-            first=math.ceil(overlay.position_sec * n / d - 1e-8),
-            end=math.ceil((overlay.position_sec + overlay.duration_sec) * n / d - 1e-8),
-        ))
 
     result = dict(
         melt=melt,
@@ -358,6 +646,10 @@ def prepare_monitor(root, timeline, assets, folder, settings):
             for c in clips
         ),
     )
+    if gpu_grades:
+        result["gpu_grades"] = gpu_grades
     if ffmpeg_live is not None:
         result["ffmpeg_live"] = ffmpeg_live
+    if ffmpeg_audio is not None:
+        result["ffmpeg_audio"] = ffmpeg_audio
     return result
