@@ -10,7 +10,24 @@
 4. Run **Start-Orca.cmd** (or launch `OrcaEditor.exe` directly from `%LOCALAPPDATA%\OrcaEditor\{{INSTALL_DIR}}`). **Do not launch `OrcaEditor.exe` from the extracted installer folder** — it looks for `.venv\Scripts\python.exe` beside itself (or `ORCA_PYTHON`) and launches `-I -X utf8 -u -m open_edit.desktop`, which activates the installer-local `.openedit-runtime.json`. No local web server or browser UI is started. If you want to open a project directly from PowerShell, run `Start-Orca.ps1 -Project "C:\path\to\project"`.
 
 **Preview and export**  
-Press **Space** to play a compatible single video track with MLT effects and captions. The live monitor uses up to 640 pixels on the long edge. Complex compositions render a preview before playing. **Auto** tries the hardware encoder first. Choose **CPU** to force software encoding. The export uses the project resolution.
+Press **Space** to play with live grades and captions. The monitor supports up to a 1920-pixel long edge at 30 fps or 1280 at 60 fps. It may use lower-resolution proxies. Complex timelines can take time to prepare. If streaming is unavailable, Orca prepares the current range and nearby frames. Playback may pause at range boundaries.
+
+Use **Export** when ready. **Auto** tries a hardware encoder and **CPU** uses software encoding. Orca freezes the selected revision and checks the output. Allow space for a snapshot of linked originals and the completed export.
+
+## Edit with an agent
+
+1. Create or open a project. **Link** references an original in place. Import makes a copy. Add the clip to your timeline. Relink a moved original by choosing the same file. Use **Collect** before moving a linked project.
+2. In **Guide**, select skills with **Here** or **All**. Save project and global settings separately. Use **Exclude global defaults** for a private project. Review the included text before connecting a host.
+3. Open **Agent** and select **Review proposals**, **Live edit** or **Read only**. Enable **Share media with host** only if the host may access project media, preview frames, clips and voice notes. A connected service may transmit these off the device.
+4. **Connect Codex CLI** requires an installed and signed-in CLI. Type a request and choose **Send to Codex**. Alternatively copy a project configuration into your MCP host or choose **Watch folder** and give a local agent the copied path. Treat configurations like access keys. Keep the session folder private, including after disconnecting. It contains snapshots, guidance and receipts.
+5. Try “Add a caption here and reduce brightness. Check the first and last frames, then report what changed.” Review mode lets you inspect a proposal before approving. Live edits appear directly. Check recent agent edits to undo a specific request. **Stop** revokes access.
+6. Select a clip and choose **Trace**. During playback drag over a subject. Enable **Suggest animation** to let the agent turn the marked path into a tracking effect. Type or record a note and choose **Save frame comment**. Comments stay out of exports unless promoted to edits.
+
+### Connected agents
+
+Read agent_context before planning. It includes the selection, frame rate, comments, skills, task and revision. Use edit_guide for operation schemas. Apply a named batch per independently reversible step. Reuse a request_id only for an identical retry. After conflicts read agent_context again. Check changes_since for affected ranges. File agents should read README.md in their session folder and publish complete commands by atomic rename.
+
+With media permission use preview_frame, contact_sheet, preview_clip or compare_preview with the latest expected_revision. Frames are zero-based. Compare using an earlier frame hash and its revision. Clips are limited to three seconds and 180 frames. Sheets hold up to six frames. Clip summaries include audio peaks and available word timings when audio is present. Estimated 512-pixel tiles measure image area. Model context, video support and billing vary by host. Only the user can start a final export in this workflow.
 
 **Optional graphics**  
 Captions work without the optional browser tools. To add Chromium and the graphics workers later, close Orca and its workers, run **Enable-Graphics.cmd** from the extracted bundle, and confirm the downloads.
@@ -21,7 +38,7 @@ The top bar switches between **Aero**, the layout based on the previous editor, 
 
 ## Your first five-minute check
 
-- Start with a **new project** in `%LOCALAPPDATA%\OrcaEditor\{{PROJECTS_DIR}}` (the installer supplies a **my-edit** starter). Open it in the native Orca window, import two short media clips, select the first, split it once, scrub across the cut, undo, and redo.
+- Start with a **new project** in your chosen projects folder (the installer supplies a **my-edit** starter). Open it in the native Orca window, import two short media clips, select the first, split it once, scrub across the cut, undo, and redo.
 - Under **Guide & review → Skills & project memory** or **Guide**, choose a bundled skill or enter harmless project notes and save. Reopen this project to verify persistence, then create a second project: its guidance should not contain the note. Real secrets never belong in a note or skill.
 - Return to the first project and export a short ordinary CPU video into a **local NTFS** directory. Try a directory name containing a space or non-ASCII characters. Open the result in a player and scrub across the cut with audio. Repeat export and verify the first output is not silently overwritten. This is a test for *your* Windows machine, not a claim that those actions have already passed there.
 - An external agent is optional. The starter files in the installed **agent-config** folder are not automatically registered. If you use one, use an explicitly **review-first** connection and read the proposed operation before approval.

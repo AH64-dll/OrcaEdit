@@ -95,12 +95,18 @@ def _visual(line: str) -> str:
     return get_display(reshape(line))
 
 
+@functools.lru_cache(maxsize=64)
+def _font_digest(path: Path, size: int, modified: int, inode: int) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def caption_image(root: Path, cue: CaptionCue, width: int, height: int) -> Path:
     if not 16 <= width <= 7680 or not 16 <= height <= 7680:
         raise ValueError("Invalid caption canvas dimensions")
     style = cue.style
     characters = "".join(sorted({c for c in cue.text if unicodedata.category(c)[0] not in "CZ"}))
     path = Path(_covering_font(str(font_path(root, style.font_id)), characters))
+    stat = path.stat()
     identity = hashlib.sha256(
         json.dumps(
             {
@@ -108,7 +114,7 @@ def caption_image(root: Path, cue: CaptionCue, width: int, height: int) -> Path:
                 "text": cue.text,
                 "style": style.model_dump(),
                 "size": [width, height],
-                "font": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "font": _font_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_ino),
             },
             sort_keys=True,
         ).encode()
@@ -118,6 +124,18 @@ def caption_image(root: Path, cue: CaptionCue, width: int, height: int) -> Path:
     output = cache / f"{identity}.png"
     if output.is_file():
         return output
+    image = _draw_caption(cue.text, style, path, width, height)
+    handle, pending = tempfile.mkstemp(suffix=".png", dir=cache)
+    os.close(handle)
+    try:
+        image.save(pending, compress_level=1)
+        os.replace(pending, output)
+    finally:
+        Path(pending).unlink(missing_ok=True)
+    return output
+
+
+def _draw_caption(content, style, path, width, height):
     scale = height / 1080
     font = ImageFont.truetype(str(path), max(1, round(style.font_size * scale)))
     stroke = round(style.stroke_width * scale)
@@ -126,7 +144,7 @@ def caption_image(root: Path, cue: CaptionCue, width: int, height: int) -> Path:
     padding = max(2, round(14 * scale))
     box_width = max(1, round(style.width * width) - 2 * padding)
     lines = []
-    for paragraph in cue.text.split("\n"):
+    for paragraph in content.split("\n"):
         line = ""
         for char in paragraph:
             if line and draw.textlength(_visual(line + char), font=font) > box_width:
@@ -170,14 +188,30 @@ def caption_image(root: Path, cue: CaptionCue, width: int, height: int) -> Path:
         stroke_width=stroke,
         stroke_fill=style.stroke_color,
     )
-    handle, pending = tempfile.mkstemp(suffix=".png", dir=cache)
-    os.close(handle)
-    try:
-        image.save(pending)
-        os.replace(pending, output)
-    finally:
-        Path(pending).unlink(missing_ok=True)
-    return output
+    return image
+
+
+@functools.lru_cache(maxsize=2048)
+def _monitor_mask(text, style_json, font, digest, width, height, folder):
+    from open_edit.ir.captions import CaptionStyle
+    image = _draw_caption(text, CaptionStyle.model_validate_json(style_json), font, width, height)
+    box = image.getchannel("A").getbbox()
+    if not box:
+        return None
+    pixels = image.crop(box).tobytes("raw","BGRA")
+    path = folder / (hashlib.sha256(pixels).hexdigest() + ".bgra")
+    if not path.exists():
+        path.write_bytes(pixels)
+    return str(path), box
+
+
+def monitor_mask(root, cue, width, height, folder):
+    """Use the export rasterizer, bypassing the full-frame PNG round trip."""
+    characters = "".join(sorted({c for c in cue.text if unicodedata.category(c)[0] not in "CZ"}))
+    path = Path(_covering_font(str(font_path(root, cue.style.font_id)), characters))
+    stat = path.stat()
+    digest = _font_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    return _monitor_mask(cue.text, cue.style.model_dump_json(), path, digest, width, height, folder)
 
 
 def caption_overlays(

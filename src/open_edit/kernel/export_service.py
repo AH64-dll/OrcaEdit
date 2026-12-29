@@ -158,8 +158,8 @@ def project_timeline(root: Path) -> Timeline:
     return _project_snapshot(root)[1]
 
 
-def export_defaults(root: Path) -> dict:
-    revision, timeline, assets = _project_snapshot(root)
+def export_defaults(root: Path, *, snapshot=None) -> dict:
+    revision, timeline, assets = snapshot if snapshot is not None else _project_snapshot(root)
     media = next(
         (
             assets[c.asset_hash]
@@ -335,8 +335,14 @@ def capture_export(root: Path, expected_revision: int, settings: ExportSettings)
         # project later drops an asset. Sidecars are mutable and must be copied.
         original = AssetStore(root / ".open_edit/assets")
         target = AssetStore(frozen_data / "assets")
-        referenced = {c.asset_hash for t in project_timeline(root).tracks for c in t.clips if c.asset_hash}
-        for asset in list_assets_from_disk(root):
+        # Select the source set from the captured graph even when the user
+        # continues editing between the database backup and the media copy.
+        library = {a.asset_hash: a for a in list_assets_from_disk(root)}
+        _, operations = store.read_snapshot()
+        captured = derive_timeline(Project(name=root.name, workdir=root, edit_graph=operations, assets=library), strict=True)
+        referenced = {c.asset_hash for t in captured.tracks for c in t.clips if c.asset_hash}
+        referenced.update(c.asset_hash for t in captured.visual_transitions for c in (t.clip_a, t.clip_b) if c.asset_hash)
+        for asset in library.values():
             if asset.linked and asset.asset_hash not in referenced:
                 continue
             source = original.path(asset.asset_hash)

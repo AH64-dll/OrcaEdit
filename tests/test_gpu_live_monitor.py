@@ -162,3 +162,23 @@ async def test_gpu_shader_env_toggle_and_multiclip_spans(tmp_path, monkeypatch):
         assert "lutyuv=" in fc and "eq=saturation=" in fc
     finally:
         await s.service.shutdown()
+
+
+def test_grade_order_and_clipping_preserved():
+    grade = Effect(effect_id="first", effect_type="color_grade", params={"contrast": 1.3})
+    light = Effect(effect_id="second", effect_type="brightness", params={"value":.8})
+    assert _extract_gpu_grade([light,grade])
+    assert _extract_gpu_grade([grade,light]) is None
+    assert _extract_gpu_grade([light,light]) is None
+
+
+def test_live_and_export_caption_rasters_identical(tmp_path):
+    from PIL import Image
+    from open_edit.ir.captions import CaptionCue
+    from open_edit.render.captions import monitor_mask, caption_image
+    from pathlib import Path
+    cue = CaptionCue(text="ORCA • اختبار",start_sec=0,end_sec=2)
+    path, box = monitor_mask(tmp_path,cue,640,360,tmp_path)
+    with Image.open(caption_image(tmp_path,cue,640,360)) as im:
+        assert box==im.getchannel("A").getbbox()
+        assert Path(path).read_bytes() == im.crop(box).tobytes("raw","BGRA")

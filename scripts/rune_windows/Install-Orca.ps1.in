@@ -40,8 +40,15 @@ function Assert-LocalDirectory([string]$Directory) {
     }
 }
 function Remove-Tree([string]$Path) {
-    # npm trees can exceed MAX_PATH, which Remove-Item in PowerShell 5.1 cannot delete.
-    if (Test-Path -LiteralPath $Path) { & "$env:SystemRoot\System32\cmd.exe" /d /c rd /s /q "\\?\$Path" }
+    $target = [IO.Path]::GetFullPath($Path)
+    if ($target -notin @((Join-Path $InstallRoot '.downloads'), (Join-Path $InstallRoot '.python-new'))) {
+        throw "Unexpected installer cleanup path $target"
+    }
+    if (Test-Path -LiteralPath $target) {
+        Assert-LocalDirectory $target
+        if ((Resolve-Path -LiteralPath $target).ProviderPath -ne $target) { throw 'Unexpected cleanup location.' }
+        [IO.Directory]::Delete("\\?\$target", $true)
+    }
 }
 function Install-PrivatePython {
     # Official python.org build from NuGet. Private to this folder: no PATH, registry or system Python changes.

@@ -1,4 +1,5 @@
 """Project-scoped desktop sessions shared by MCP and the local command inbox."""
+
 from __future__ import annotations
 
 import hashlib
@@ -22,8 +23,10 @@ def _read(conn):
 
 def _write(conn, state):
     state["serial"] = state.get("serial", 0) + 1
-    conn.execute("INSERT OR REPLACE INTO project_meta(key,value) VALUES(?,?)",
-                 (KEY, json.dumps(state, ensure_ascii=False)))
+    conn.execute(
+        "INSERT OR REPLACE INTO project_meta(key,value) VALUES(?,?)",
+        (KEY, json.dumps(state, ensure_ascii=False)),
+    )
 
 
 def _digest(root, token):
@@ -44,8 +47,16 @@ def connect(root, mode, host, *, media=False):
     with open_store(root)._conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         state = _read(conn)
-        state.update(digest=_digest(root, token), mode=mode, host=host, media=media is True,
-                     task=None, acknowledged=None, connected_at=time.time(), seen=None)
+        state.update(
+            digest=_digest(root, token),
+            mode=mode,
+            host=host,
+            media=media is True,
+            task=None,
+            acknowledged=None,
+            connected_at=time.time(),
+            seen=None,
+        )
         _write(conn, state)
     return token
 
@@ -61,8 +72,13 @@ def disconnect(root, *, stop=False):
 
 def check(conn, root, token, mode=None):
     state = _read(conn)
-    if (not token or not secrets.compare_digest(state.get("digest", ""), _digest(root, token))
-            or not state.get("mode") or mode and state["mode"] != mode):
+    if (
+        not token
+        or not secrets.compare_digest(state.get("digest", ""), _digest(root, token))
+        or not state.get("mode")
+        or mode
+        and state["mode"] != mode
+    ):
         raise PermissionError("Orca disconnected this session. Reconnect from the active project.")
     return state
 
@@ -95,35 +111,50 @@ def post(root, text, *, token=None, done=False, time_sec=None, context_version=N
 def context(root, token):
     from open_edit.kernel.studio_service import get_editing_context
     from open_edit.kernel.review_threads import threads
+
     store = open_store(root)
     result = get_editing_context(root, view="brief")
     from open_edit.kernel.export_service import export_defaults
+
     defaults = export_defaults(root)
     if defaults["graph_revision"] != result["graph_revision"]:
         raise ValueError("Timeline changed. Read the context again.")
     settings = defaults["settings"]
     from open_edit.storage.assets import list_assets_from_disk
+
     result["transcript_available"] = any(a.alignment for a in list_assets_from_disk(root))
     result["fps"] = [settings["fps_num"], settings["fps_den"]]
     result["playhead_frame"] = round(result["playhead_sec"] * settings["fps_num"] / settings["fps_den"])
     result.update(compiled(root))
     result["project_id"] = store.project_id
-    notes = threads(root,project_id=store.project_id,pending=True)
-    result["notes"] = sorted(notes,key=lambda item:abs(item["anchor"].get("t_start",0)-result["playhead_sec"]))[:10]
+    notes = threads(root, project_id=store.project_id, pending=True)
+    result["notes"] = sorted(
+        notes, key=lambda item: abs(item["anchor"].get("t_start", 0) - result["playhead_sec"])
+    )[:10]
     result["note_count"] = len(notes)
     with store._conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         state = check(conn, root, token)
+        if store._revision_in(conn) != result["graph_revision"]:
+            from open_edit.storage.edit_graph import GraphRevisionConflict
+
+            raise GraphRevisionConflict(result["graph_revision"], store._revision_in(conn))
         state.update(acknowledged=result["context_version"], seen=time.time())
         _write(conn, state)
-        result.update(task=state.get("task"), messages=state.get("messages", [])[-10:],
-                      mode=state["mode"], media_permission=state["media"])
+        result.update(
+            task=state.get("task"),
+            messages=state.get("messages", [])[-10:],
+            mode=state["mode"],
+            media_permission=state["media"],
+        )
     return result
 
 
 def receipt(store, req_id, digest):
     with store._conn() as conn:
-        row = conn.execute("SELECT value FROM project_meta WHERE key=?", ("live_request:" + req_id,)).fetchone()
+        row = conn.execute(
+            "SELECT value FROM project_meta WHERE key=?", ("live_request:" + req_id,)
+        ).fetchone()
     if row:
         record = json.loads(row[0])
         if record["hash"] != digest:
@@ -135,6 +166,7 @@ def apply(root, token, params):
     from open_edit.kernel.studio_service import commit_studio
     from open_edit.storage.edit_graph import GraphRevisionConflict
     from open_edit.mcp.scoped import validate_batch
+
     store = open_store(root)
     state = validate(root, token, "live")
     validate_batch(params, live=True)
@@ -145,19 +177,30 @@ def apply(root, token, params):
         return previous
     version = compiled(root)["context_version"]
     if state.get("acknowledged") != version or params.get("context_version", version) != version:
-        raise ValueError("Read query_project(agent_context) before editing. Instructions changed or were not read.")
+        raise ValueError(
+            "Read query_project(agent_context) before editing. Instructions changed or were not read."
+        )
+
     def authorize(conn):
         current = check(conn, root, token, "live")
         if current.get("acknowledged") != version or current.get("task") != state.get("task"):
             raise ValueError("The active request changed. Read agent_context again.")
         if conn.execute("SELECT 1 FROM project_meta WHERE key=?", ("live_request:" + key,)).fetchone():
             raise ValueError("Duplicate request ID")
+
     reset = live_events.guard.set(authorize)
     mark = live_events.request_hash.set(digest)
     try:
         try:
-            result = commit_studio(root, author="ai", request_id=key, expected_revision=params["expected_revision"],
-                                   label=params["label"], ops=params.get("ops", []), changes=params.get("changes", []))
+            result = commit_studio(
+                root,
+                author="ai",
+                request_id=key,
+                expected_revision=params["expected_revision"],
+                label=params["label"],
+                ops=params.get("ops", []),
+                changes=params.get("changes", []),
+            )
         except (GraphRevisionConflict, ValueError):
             previous = receipt(store, key, digest)
             if previous:

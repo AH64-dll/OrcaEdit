@@ -8,6 +8,7 @@ fallback for MLT-only effects.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import math
 import os
@@ -79,10 +80,17 @@ def _extract_gpu_grade(effects: list[Any]) -> dict[str, float] | None:
     so exact filter ordering is preserved without partial splitting.
     """
     grade = _default_grade()
+    # The shader has a fixed order and one set of uniforms. Preserve repeated
+    # or reordered effects in the FFmpeg graph where clipping is significant.
+    last = -1
     for eff in effects:
         etype = getattr(eff, "effect_type", "")
         if etype not in _GPU_SHADER_EFFECTS:
             return None
+        group = 0 if etype=="brightness" else 2 if etype in ("colorbalance","grade_colorbalance") else 1
+        if group <= last:
+            return None
+        last = group
         params = getattr(eff, "params", None) or {}
         if etype == "brightness":
             level = float(params.get("value", params.get("level", 1.0)))
@@ -193,13 +201,14 @@ def _build_ffmpeg_audio_plan(plan, fps, total_frames: int, ffmpeg_bin: str) -> d
     # Fast single-clip seekable audio: -ss before -i for instant <50ms play start!
     if len(tracks) == 1 and len(tracks[0]) == 1 and tracks[0][0]["kind"] == "clip":
         piece = tracks[0][0]
-        # Keep fades accurate by only using input -ss when no afade filters are attached.
-        has_fade = any(f.startswith("afade=") for f in piece["filters"])
-        if not has_fade:
+        # Give time-dependent fades their original clip PTS even after an
+        # input seek. Avoid decoding minutes of audio to review a late frame.
+        if all(f.startswith(("afade=", "volume=", "pan=")) for f in piece["filters"]):
             args_before = ["-nostdin", "-loglevel", "error"]
             args_after: list[str] = ["-i", piece["path"], "-vn"]
             if piece["filters"]:
-                args_after += ["-af", ",".join(piece["filters"])]
+                chain = ["asetpts=PTS-STARTPTS+__ORCA_START_SEC__/TB", *piece["filters"], "asetpts=PTS-STARTPTS"]
+                args_after += ["-af", ",".join(chain)]
             args_after += [
                 "-t", "__ORCA_REMAINING_SEC__",
                 "-ar", "48000", "-ac", "2",
@@ -209,6 +218,12 @@ def _build_ffmpeg_audio_plan(plan, fps, total_frames: int, ffmpeg_bin: str) -> d
                 "bin": ffmpeg_bin,
                 "seek_mode": "input",
                 "base_in_sec": float(piece["in_sec"]),
+                # Allow a tail-only trim to retain already-buffered PCM when
+                # the only timing change is the standard 30ms end fade.
+                "tail_key": [piece["path"], piece["in_sec"], [f for f in piece["filters"]
+                             if not f.startswith("afade=t=out:")]] if all(
+                    not f.startswith("afade=t=out:") or f.endswith(":d=0.030")
+                    for f in piece["filters"]) else None,
                 "args_before": args_before,
                 "args_after": args_after,
             }
@@ -500,6 +515,22 @@ def _build_ffmpeg_live_plan(
     }, ffmpeg_audio
 
 
+@lru_cache(maxsize=2048)
+def _caption_mask(source, size, modified, inode, folder):
+    # Only retain a path and bounds. Decode each raster once per monitor, even
+    # when the next graph revision contains hundreds of unchanged captions.
+    with Image.open(source) as im:
+        rgba = im.convert("RGBA")
+        box = rgba.getchannel("A").getbbox()
+        if not box:
+            return None
+        pixels = rgba.crop(box).tobytes("raw", "BGRA")
+    path = folder / (hashlib.sha256(pixels).hexdigest() + ".bgra")
+    if not path.exists():
+        path.write_bytes(pixels)
+    return str(path), box
+
+
 def prepare_monitor(root, timeline, assets, folder, settings, *, force_live=False, edge=None):
     video = [t for t in timeline.tracks if t.kind == "video" and t.clips and not t.hidden]
     if not video or not timeline.duration_sec:
@@ -548,8 +579,26 @@ def prepare_monitor(root, timeline, assets, folder, settings, *, force_live=Fals
         timeline = materialize_graphics_documents(timeline, root)
 
     profile = RenderProfile(name="monitor", width=w, height=h, frame_rate_num=n, frame_rate_den=d)
+    # For the ordinary single video track, upload text directly to the GPU.
+    # Mixed overlays retain the full compositor to honor z-order and alpha.
+    masks_direct = []
+    if (len(video)==1 and timeline.captions and not timeline.object_tracks
+            and not timeline.graphics_documents and not timeline.remotion_compositions
+            and not timeline.overlays and not timeline.visual_transitions
+            and os.environ.get("ORCA_LIVE_GPU_SHADER", "1").strip().lower() not in {"0","false","no"}):
+        from open_edit.render.captions import monitor_mask
+        for cue in timeline.captions.values():
+            if not cue.enabled:
+                continue
+            mask = monitor_mask(root, cue, w, h, folder)
+            if mask:
+                masks_direct.append(dict(path=mask[0],box=mask[1],first=math.ceil(cue.start_sec*n/d-1e-8),
+                                         end=math.ceil(cue.end_sec*n/d-1e-8)))
+        if _max_overlapping_captions(masks_direct) > _MAX_GPU_CAPTIONS:
+            masks_direct.clear()
+    base = timeline.model_copy(update={"captions":{}}) if masks_direct else timeline
     plan = build_render_plan(
-        timeline, [], AssetStore(root / ".open_edit/assets"), "proxy",
+        base, [], AssetStore(root / ".open_edit/assets"), "proxy",
         frame_profile=profile,
     )
     melt = shutil.which("melt")
@@ -561,15 +610,12 @@ def prepare_monitor(root, timeline, assets, folder, settings, *, force_live=Fals
         for overlay in overlay_clips:
             if not (overlay.still and overlay.label.startswith("caption:")):
                 continue
-            with Image.open(overlay.media_path) as im:
-                rgba = im.convert("RGBA")
-                box = rgba.getchannel("A").getbbox()
-                if not box:
-                    continue
-                pixels = rgba.crop(box).tobytes("raw", "BGRA")
-            path = folder / (hashlib.sha256(pixels).hexdigest() + ".bgra")
-            if not path.exists():
-                path.write_bytes(pixels)
+            source = Path(overlay.media_path)
+            stat = source.stat()
+            item = _caption_mask(source, stat.st_size, stat.st_mtime_ns, stat.st_ino, folder)
+            if item is None:
+                continue
+            path, box = item
             out.append(dict(
                 path=str(path), box=box,
                 first=math.ceil(overlay.position_sec * n / d - 1e-8),
@@ -577,11 +623,14 @@ def prepare_monitor(root, timeline, assets, folder, settings, *, force_live=Fals
             ))
         return out
 
-    masks = _build_masks(plan.overlay_clips)
+    if masks_direct and plan.overlay_clips:
+        masks_direct.clear()
+        plan = build_render_plan(timeline, [], AssetStore(root / ".open_edit/assets"), "proxy", frame_profile=profile)
+    masks = masks_direct or _build_masks(plan.overlay_clips)
     only_static_captions = bool(plan.overlay_clips) and all(
         o.still and o.label.startswith("caption:") for o in plan.overlay_clips
     )
-    gpu_captions_offloaded = (
+    gpu_captions_offloaded = bool(masks_direct) or (
         only_static_captions
         and len(masks) == len(plan.overlay_clips)
         and _max_overlapping_captions(masks) <= _MAX_GPU_CAPTIONS

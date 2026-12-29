@@ -63,6 +63,7 @@ struct Guide {
     choices: Value,
     selected: Vec<String>,
     defaults: Vec<String>,
+    disabled: Vec<String>,
     private: bool,
     search: TextEdit,
     global: TextEdit,
@@ -132,6 +133,7 @@ struct Editor {
     remap: Option<(f64, f64)>,
     guide_rev: Value,
     player: Option<Player>,
+    window: Option<(f64, f64)>,
     monitor: Option<live::Live>,
     cpu_only: bool,
     playing: bool,
@@ -203,19 +205,25 @@ impl Editor {
     fn send(&mut self, mut request: Value) {
         let action = string(&request["action"]).to_string();
         if !self.rendering.is_empty()
-            && (self.rendering != "export" || matches!(action.as_str(), "new" | "open" | "export"))
+            && self.rendering == "export"
+            && matches!(action.as_str(), "new" | "open" | "export")
             && !matches!(action.as_str(), "poll" | "cancel" | "disconnect" | "stop")
         {
             self.fail("Finish or cancel the current render first.");
             return;
         }
-        if self.pending.iter().any(|p| p != "poll")
-            && !matches!(action.as_str(), "disconnect" | "stop")
+        if self
+            .pending
+            .iter()
+            .any(|p| !matches!(p.as_str(), "poll" | "preview"))
+            && !matches!(action.as_str(), "disconnect" | "stop" | "cancel")
         {
+            self.fail("An edit is still being saved. Try again when it finishes.");
             return;
         }
         if action == "preview" {
             request["interactive"] = json!(true);
+            request["time"] = json!(self.cursor);
         }
         if request["revision"].is_null() {
             request["revision"] = self.project["revision"].clone();
@@ -260,10 +268,14 @@ impl Editor {
         if let Some(p) = &self.player {
             p.pause();
             self.playing = false;
-            if fast {
-                p.seek_fast(self.cursor)
+            let (first, end) = self.window.unwrap_or((0., self.duration()));
+            if self.window.is_some() && (self.cursor < first || self.cursor >= end) {
+                self.refresh_monitor = true;
+                self.autoplay = false;
+            } else if fast {
+                p.seek_fast(self.cursor - first)
             } else {
-                p.seek(self.cursor)
+                p.seek(self.cursor - first)
             }
         }
     }
@@ -278,11 +290,16 @@ impl Editor {
             if p.is_playing() {
                 p.pause();
                 self.playing = false;
-                self.cursor = p.time();
+                self.cursor = p.time() + self.window.map_or(0., |w| w.0);
             } else {
                 if self.cursor >= self.duration() || p.state() == PlayerState::Ended {
-                    p.seek(0.);
                     self.cursor = 0.;
+                    if self.window.is_some_and(|w| w.0 > 0.) {
+                        self.refresh_monitor = true;
+                        self.autoplay = true;
+                        return;
+                    }
+                    p.seek(0.);
                 }
                 p.play();
                 self.playing = true;
@@ -351,7 +368,7 @@ impl Editor {
                 "Rendering and verifying export…"
             }
             .into();
-        } else if action == "poll" || action == "cancel" {
+        } else if action == "poll" || action == "cancel" || self.rendering == "preview" {
             self.rendering.clear();
         }
         if let Some(msg) = data["message"].as_str() {
@@ -391,7 +408,9 @@ impl Editor {
                 self.autoplay = false;
                 self.proposal = Value::Null;
             }
-            if action == "relink" && number(&data["project"]["duration"]) > 0. {
+            if (action == "relink" || data["offline"] == false)
+                && number(&data["project"]["duration"]) > 0.
+            {
                 self.refresh_monitor = true;
             }
             if new {
@@ -429,14 +448,20 @@ impl Editor {
             if self.clip().is_none() {
                 self.selected.clear();
             }
-            if new || matches!(action.as_str(), "guidance" | "defaults" | "refresh") {
+            if new || action == "defaults" || action == "refresh" {
+                let defaults = &self.project["defaults"]["guidance"];
+                self.guide.global = TextEdit::new(string(&defaults["memory"]));
+                self.guide.defaults = list(&defaults["skills"])
+                    .iter()
+                    .map(|v| string(v).to_string())
+                    .collect();
+            }
+            if new || action == "guidance" || action == "refresh" {
                 let g = &self.project["guidance"];
                 self.guide_rev = g["revision"].clone();
                 self.memory = TextEdit::new(string(&g["guidance"]["memory"]));
                 let local = &g["guidance"];
-                let defaults = &self.project["defaults"]["guidance"];
-                self.guide.global = TextEdit::new(string(&defaults["memory"]));
-                self.guide.defaults = list(&defaults["skills"])
+                self.guide.disabled = list(&local["disabled_skills"])
                     .iter()
                     .map(|v| string(v).to_string())
                     .collect();
@@ -453,14 +478,6 @@ impl Editor {
                 self.guide.filename = string(&local["filename"]).into();
                 self.guide.preview.clear();
                 self.guide.search.clear();
-                for key in &self.guide.defaults {
-                    if !self.guide.private
-                        && !list(&local["disabled_skills"]).contains(&json!(key))
-                        && !self.guide.selected.contains(key)
-                    {
-                        self.guide.selected.push(key.clone());
-                    }
-                }
             }
             if !list(&self.project["proposals"])
                 .iter()
@@ -486,7 +503,7 @@ impl Editor {
             }
             let plan = data["live"].take();
             if let Some(current) = &mut self.monitor
-                && current.reschedule(&plan).unwrap_or(false)
+                && current.refresh_at(&plan, self.cursor).unwrap_or(false)
             {
                 self.remap = None;
                 self.autoplay = false;
@@ -505,6 +522,24 @@ impl Editor {
             self.autoplay = false;
         }
         if let Some(path) = data["preview"].as_str() {
+            if data["preview_revision"].is_number()
+                && data["preview_revision"] != self.project["revision"]
+            {
+                self.next_poll = None;
+                return;
+            }
+            self.window = data["preview_start"]
+                .as_f64()
+                .zip(data["preview_end"].as_f64());
+            if let Some((first, end)) = self.window {
+                let fps = number(&self.project["fps"]).max(1.);
+                self.cursor =
+                    ((self.cursor * fps).round() / fps).min((self.duration() - 1. / fps).max(0.));
+                if self.cursor + 0.00001 < first || self.cursor >= end {
+                    self.refresh_monitor = true;
+                    return;
+                }
+            }
             self.monitor = None;
             let player = Player::new(path.to_owned().into());
             if let Some(w) = &self.waker {
@@ -514,7 +549,7 @@ impl Editor {
                 self.cursor = 0.;
             }
             if self.cursor > 0. {
-                player.seek(self.cursor);
+                player.seek((self.cursor - self.window.map_or(0., |w| w.0)).max(0.));
             }
             player.set_volume(self.volume);
             if self.autoplay || self.playing {
@@ -577,10 +612,14 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
             changed = true;
         } else if s.playing || p.is_playing() {
             tx.wake_after(Duration::from_millis(33));
-            s.cursor = p.time().clamp(0., s.duration());
+            s.cursor = (p.time() + s.window.map_or(0., |w| w.0)).clamp(0., s.duration());
             if p.state() == PlayerState::Ended {
                 s.playing = false;
-                s.cursor = s.duration();
+                s.cursor = s.window.map_or(s.duration(), |w| w.1.min(s.duration()));
+                if s.cursor + 0.5 / number(&s.project["fps"]).max(1.) < s.duration() {
+                    s.autoplay = true;
+                    s.refresh_monitor = true;
+                }
             }
             changed = true;
         }
@@ -615,9 +654,13 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
     if !s.project.is_null() {
         if s.refresh_monitor && s.pending.is_empty() && s.rendering != "preview" {
             s.refresh_monitor = false;
-            s.act("preview");
+            if s.window.is_some() && s.player.is_some() && s.autoplay {
+                s.send(json!({"action":"preview","live":false}));
+            } else {
+                s.act("preview");
+            }
         }
-        let interval = Duration::from_millis(if !s.rendering.is_empty() {
+        let interval = Duration::from_millis(if s.rendering == "preview" {
             120
         } else if !s.project["agent"]["mode"].is_null() || s.playing {
             35
@@ -630,7 +673,7 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
                 .map(|p| &p["proposal_id"])
                 .collect();
             s.send(
-                json!({"action":"poll","pending":pending,"serial":s.project["agent"]["serial"]}),
+                json!({"action":"poll","pending":pending,"serial":s.project["agent"]["serial"],"time":s.cursor,"id":s.selected}),
             );
             s.next_poll = Some(Instant::now() + interval);
         }
@@ -764,6 +807,162 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    #[ignore = "set ORCA_INTEGRATION_MEDIA to a six-second test fixture"]
+    fn native_edit_loop() {
+        use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+        use std::{
+            fs, thread,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let Ok(media) = std::env::var("ORCA_INTEGRATION_MEDIA") else {
+            return;
+        };
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64()
+        };
+        let folder = std::env::temp_dir().join(format!("orca-qualify-{}", now()));
+        let mut child = std::process::Command::new(std::env::var("ORCA_PYTHON").unwrap())
+            .args(["-I", "-B", "-X", "utf8", "../scripts/qualify_live_edits.py"])
+            .arg(&folder)
+            .arg(media)
+            .spawn()
+            .unwrap();
+        let path = folder.join("live");
+        let mut rt = Runtime::new(
+            Editor {
+                zoom: 1.,
+                bridge: Some(Bridge::start(std::sync::Arc::new(|| {}))),
+                ..Default::default()
+            },
+            |s, _| {
+                let node = rune::col().w_full().h_full();
+                if let Some(m) = &s.monitor {
+                    node.child(m.view())
+                } else {
+                    node
+                }
+            },
+            (960., 540.),
+            Env {
+                scale: 1.,
+                system_dark: true,
+            },
+        );
+        let gpu = Gpu::try_new(rune::gpu::Instance::default(), None).unwrap();
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.set_sync_element_shaders(true);
+        let target = Offscreen::new(&gpu.device, 960, 540);
+        let mut samples = vec![];
+        let mut previous: Vec<u8> = vec![];
+        let mut paused = 0.;
+        for i in 0..=65 {
+            if i > 0 {
+                fs::write(folder.join(format!("go{i}")), b"").unwrap();
+            }
+            let start = Instant::now();
+            let mut event = Value::Null;
+            let mut opening = false;
+            let mut last = 0.;
+            loop {
+                rt.update(|s, tx| {
+                    poll(s, 0., tx);
+                });
+                assert!(
+                    !rt.state.error,
+                    "{} step {}: {}",
+                    folder.display(),
+                    i,
+                    rt.state.status
+                );
+                assert!(
+                    start.elapsed().as_secs() < 15,
+                    "Step {i} timed out: {}",
+                    rt.state.status
+                );
+                if event.is_null()
+                    && let Ok(bytes) = fs::read(folder.join(format!("done{i}")))
+                {
+                    event = serde_json::from_slice(&bytes).unwrap();
+                    if i == 0 {
+                        rt.state.send(json!({"action":"open","path":path}));
+                    }
+                }
+                if i == 0 && !rt.state.project.is_null() && !opening {
+                    rt.state.cursor = 0.5;
+                    rt.state.toggle();
+                    opening = true;
+                }
+                if !event.is_null()
+                    && rt.state.project["revision"] == event["revision"]
+                    && rt.state.monitor.is_some()
+                    && rt.state.prepared.is_none()
+                    && !rt.state.refresh_monitor
+                    && !rt.state.pending.iter().any(|p| p == "preview")
+                    && (i > 0 || rt.state.cursor > 0.52)
+                {
+                    rt.invalidate();
+                    rt.frame(1. / 60.);
+                    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+                    let pixels = target.read(&gpu.device);
+                    let latency = if i == 0 {
+                        start.elapsed().as_secs_f64() * 1000.
+                    } else {
+                        (now() - number(&event["ready"])) * 1000.
+                    };
+                    if i <= 4 {
+                        assert!(rt.state.playing, "Stopped at {i}");
+                    }
+                    if i == 4 {
+                        rt.state.toggle();
+                        paused = rt.state.cursor;
+                    }
+                    if i > 4 {
+                        assert!((rt.state.cursor - paused).abs() < 0.036);
+                    }
+                    if (6..=35).contains(&i) {
+                        assert_ne!(
+                            pixels[960 * 4 * 410..960 * 4 * 470]
+                                == previous[960 * 4 * 410..960 * 4 * 470],
+                            true,
+                            "Caption did not refresh"
+                        );
+                    }
+                    previous = pixels;
+                    let kind = if i < 6 {
+                        "warmup"
+                    } else if i <= 35 {
+                        "caption"
+                    } else {
+                        "trim"
+                    };
+                    samples.push(json!({"step":i,"kind":kind,"revision":event["revision"],"ack":event["ack_ms"],"render_ms":latency,"cursor":rt.state.cursor}));
+                    if i % 10 == 0 || i <= 5 {
+                        println!("{} {}", rt.state.status, samples.last().unwrap());
+                    }
+                    break;
+                }
+                if rt.state.playing && rt.state.cursor > last {
+                    rt.invalidate();
+                    rt.frame(1. / 60.);
+                    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+                    last = rt.state.cursor;
+                }
+                thread::sleep(Duration::from_millis(3));
+            }
+        }
+        assert!(child.wait().unwrap().success());
+        fs::write(
+            folder.join("metrics.json"),
+            serde_json::to_vec_pretty(&samples).unwrap(),
+        )
+        .unwrap();
+        println!("Saved {}", folder.display());
+    }
 
     fn press(rt: &mut Runtime<Editor>, key: &str) {
         let (x, y) = rt

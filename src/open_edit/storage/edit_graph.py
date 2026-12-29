@@ -266,6 +266,7 @@ class EditGraphStore:
         studio_changes: list[dict] | None = None,
         author: str = 'user', request_id: str | None = None,
         receipt: dict | None = None,
+        event_timelines: tuple | None = None,
         status_changes: dict | None = None, reverted_targets: list[str] | None = None,
         proposal_id: str | None = None,
     ) -> list[int]:
@@ -363,7 +364,7 @@ class EditGraphStore:
             action_id = _history.record(conn, ops, action_label, current_revision,
                             object_changes=object_changes, author=author, request_id=request_id,
                             status_changes=status_changes, reverted_targets=reverted_targets)
-            live_events.publish(conn, current_revision, action_id, action_author, request_id, ops, object_changes)
+            live_events.publish(conn, current_revision, action_id, action_author, request_id, ops, object_changes, timelines=event_timelines)
             # Snapshots are keyed by graph hash. Retain prior revisions for
             # localized preview comparisons; a changed graph cannot hit them.
             if receipt is not None:

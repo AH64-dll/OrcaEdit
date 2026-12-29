@@ -795,7 +795,7 @@ def main() -> None:
             raise RuntimeError("Source changed during packaging")
         (stage / "BUILD.json").write_text(json.dumps({
             "version": version, "commit": commit, "protocol": 2, "rune": rune_rev,
-            "features": ["native-file-dialog", "WGSL monitor", "MCP"],
+            "features": ["native-file-dialog", "WGSL monitor", "MCP", "scoped live edits", "range review", "project skills", "linked media", "motion and voice notes"],
             "exeSha256": sha256_file(stage / "OrcaEditor.exe"), "wheelSha256": wheel_info["sha256"],
         }, indent=2) + "\n", encoding="utf-8")
         # Write MANIFEST.sha256 covering every other staged file.

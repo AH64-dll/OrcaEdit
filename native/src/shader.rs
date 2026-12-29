@@ -23,46 +23,27 @@ fn orca_apply_grade(in_rgb: vec3<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f3
     let gamma = p0.z;
     let saturation = p0.w;
 
-    // 1. MLT-exact Rec.709 TV-range YUV brightness scaling (filter_brightness.c).
-    if (abs(brightness - 1.0) > 0.00001) {
-        let y = 16.0 + 219.0 * (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
-        let cb = 128.0 + 224.0 * (-0.1145721 * rgb.r - 0.3854279 * rgb.g + 0.5 * rgb.b);
-        let cr = 128.0 + 224.0 * (0.5 * rgb.r - 0.4541529 * rgb.g - 0.0458471 * rgb.b);
-
-        let y2 = clamp(y * brightness, 16.0, 235.0);
-        let cb2 = clamp((cb - 128.0) * brightness + 128.0, 16.0, 240.0);
-        let cr2 = clamp((cr - 128.0) * brightness + 128.0, 16.0, 240.0);
-
-        let yn = (y2 - 16.0) / 219.0;
-        let cbn = (cb2 - 128.0) / 224.0;
-        let crn = (cr2 - 128.0) / 224.0;
-
-        rgb = clamp(
-            vec3<f32>(
-                yn + 1.5748 * crn,
-                yn - 0.1873243 * cbn - 0.4681243 * crn,
-                yn + 1.8556 * cbn,
-            ),
-            vec3<f32>(0.0),
-            vec3<f32>(1.0),
-        );
-    }
-
-    // 2. FFmpeg eq=contrast.
-    if (abs(contrast - 1.0) > 0.00001) {
-        rgb = clamp((rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-
-    // 3. FFmpeg eq=gamma.
-    if (abs(gamma - 1.0) > 0.00001) {
-        let inv_g = 1.0 / max(gamma, 0.01);
-        rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(inv_g));
-    }
-
-    // 4. FFmpeg eq=saturation (Rec.709 luma).
-    if (abs(saturation - 1.0) > 0.00001) {
-        let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        rgb = clamp(mix(vec3<f32>(luma), rgb, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
+    // The final lutyuv and eq stages operate on encoded luma and chroma.
+    // Keep this order, including video-range clamping before eq. Applying
+    // gamma to each RGB component instead shifts the hue of saturated colors.
+    if (any(abs(p0 - vec4<f32>(1.0)) > vec4<f32>(0.00001))) {
+        var y = 16.0 + 219.0 * dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        var cb = 224.0 * dot(rgb, vec3<f32>(-0.1145721, -0.3854279, 0.5));
+        var cr = 224.0 * dot(rgb, vec3<f32>(0.5, -0.4541529, -0.0458471));
+        if (abs(brightness - 1.0) > 0.00001) {
+            y = clamp(floor(round(y) * brightness), 16.0, 235.0);
+            cb = clamp(floor(round(cb) * brightness), -112.0, 112.0);
+            cr = clamp(floor(round(cr) * brightness), -112.0, 112.0);
+        }
+        y = clamp((y / 255.0 - 0.5) * contrast + 0.5, 0.0, 1.0);
+        if (abs(gamma - 1.0) > 0.00001) {
+            y = pow(y, 1.0/max(gamma, 0.01));
+        }
+        let l = (y * 255.0 - 16.0) / 219.0;
+        let u = clamp(cb*saturation, -128.0, 127.0)/224.0;
+        let v = clamp(cr*saturation, -128.0, 127.0)/224.0;
+        rgb = clamp(vec3<f32>(l + 1.5748*v, l - 0.1873243*u - 0.4681243*v, l + 1.8556*u),
+                    vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // 5. FFmpeg colorbalance (shadows / midtones / highlights smooth weights).
@@ -330,7 +311,8 @@ impl GpuPipeline {
                     }
                     let cw = r - l;
                     let ch = bottom - t;
-                    let mut bgra = std::fs::read(string(&cue["path"])).map_err(|e| e.to_string())?;
+                    let mut bgra =
+                        std::fs::read(string(&cue["path"])).map_err(|e| e.to_string())?;
                     if bgra.len() != cw * ch * 4 {
                         return Err("Caption mask truncated".into());
                     }
@@ -345,7 +327,8 @@ impl GpuPipeline {
                         cw as f32 / self.width,
                         ch as f32 / self.height,
                     ];
-                    self.caption_cache.insert(i, CachedCaption { pixels, norm_rect });
+                    self.caption_cache
+                        .insert(i, CachedCaption { pixels, norm_rect });
                 }
                 let entry = &self.caption_cache[&i];
                 self.active_captions
@@ -358,8 +341,12 @@ impl GpuPipeline {
                     rect_uniform.set([0.0; 4]);
                 }
             }
-            self.u_meta
-                .set([self.width, self.height, self.active_captions.len() as f32, 0.0]);
+            self.u_meta.set([
+                self.width,
+                self.height,
+                self.active_captions.len() as f32,
+                0.0,
+            ]);
         }
 
         Ok(changed)

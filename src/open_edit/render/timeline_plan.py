@@ -257,6 +257,9 @@ def _source_proxy_fallback_reason(asset: object, store: AssetStore) -> str:
 
 def _enqueue_missing_source_proxy(store: AssetStore, asset_hash: str) -> bool:
     """Queue one host-side proxy job when the Task 2 service is available."""
+    from open_edit.storage.assets import source_proxy_auto_enqueue_enabled
+    if not source_proxy_auto_enqueue_enabled():
+        return False
     try:
         from open_edit.kernel.asset_proxy_jobs import (
             DEFAULT_ASSET_PROXY_JOB_SERVICE,

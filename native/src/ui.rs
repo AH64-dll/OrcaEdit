@@ -578,13 +578,30 @@ fn drawing(s: &Editor, screen: El) -> El {
                 .border(2., c(0xffc454)),
         );
     }
-    let mut previous = None;
+    let mut previous: Option<(f32, f32)> = None;
     for &(x, y) in &s.mark.pixels {
         if let Some((u, v)) = previous
             && s.mark.tool == "arrow"
         {
-            for i in 1..40 {
-                let f = i as f32 / 40.;
+            let length = (x - u).hypot(y - v).max(1.);
+            let dx = (x - u) / length;
+            let dy = (y - v) / length;
+            for side in [-1., 1.] {
+                for i in 1..12 {
+                    let k = i as f32;
+                    overlay = overlay.child(
+                        el().absolute(
+                            x - k * (dx + 0.65 * side * dy),
+                            y - k * (dy - 0.65 * side * dx),
+                        )
+                        .size(3., 3.)
+                        .fill(c(0xffc454)),
+                    );
+                }
+            }
+            let count = (length / 2.).clamp(1., 400.) as i32;
+            for i in 1..count {
+                let f = i as f32 / count as f32;
                 overlay = overlay.child(
                     el().absolute(u + (x - u) * f, y * f + v * (1. - f))
                         .size(3., 3.)
@@ -1102,7 +1119,6 @@ fn guidance(s: &Editor) -> El {
                .on_edit(|s:&mut Editor|&mut s.guide.search))
         .child(btn("exclude-global","Exclude global defaults",None,g.private,true,|s,_|{
             s.guide.private=!s.guide.private;
-            if s.guide.private { s.guide.selected.retain(|k| !s.guide.defaults.contains(k)); }
         }));
     for choice in list(&g.choices) {
         let key = string(&choice["id"]).to_string();
@@ -1112,6 +1128,8 @@ fn guidance(s: &Editor) -> El {
         {
             continue;
         }
+        let active = g.selected.contains(&key)
+            || (!g.private && g.defaults.contains(&key) && !g.disabled.contains(&key));
         let local = key.clone();
         let global = key.clone();
         let preview = key.clone();
@@ -1127,15 +1145,22 @@ fn guidance(s: &Editor) -> El {
                     .gap(3.)
                     .child(btn(
                         &format!("here-{key}"),
-                        if g.selected.contains(&key) {
-                            "✓ Here"
-                        } else {
-                            "Here"
-                        },
+                        if active { "✓ Here" } else { "Here" },
                         None,
-                        g.selected.contains(&key),
+                        active,
                         true,
-                        move |s, _| flip_key(&mut s.guide.selected, &local),
+                        move |s, _| {
+                            let g = &mut s.guide;
+                            g.selected.retain(|k| k != &local);
+                            g.disabled.retain(|k| k != &local);
+                            if active {
+                                if g.defaults.contains(&local) {
+                                    g.disabled.push(local.clone());
+                                }
+                            } else {
+                                g.selected.push(local.clone());
+                            }
+                        },
                     ))
                     .child(btn(
                         &format!("all-{key}"),
@@ -1169,9 +1194,8 @@ fn guidance(s: &Editor) -> El {
         .child(text_input(&g.custom,type_::BODY.lh(18.)).key("custom-skill").label("Paste Markdown").return_inserts_newline(true)
             .h(68.).padding(8.).fill(c(BG)).color(c(INK)).on_edit(|s:&mut Editor|&mut s.guide.custom))
         .child(btn("save-guide","Save project",None,true,true,|s,_|{
-            let disabled:Vec<_>=s.guide.defaults.iter().filter(|v|!s.guide.selected.contains(v)).collect();
             s.send(json!({"action":"guidance","memory":s.memory.text,"skills":s.guide.selected,
-                "disabled_skills":disabled,"private":s.guide.private,"clear_custom":true,"markdown":s.guide.custom.text,
+                "disabled_skills":s.guide.disabled,"private":s.guide.private,"clear_custom":true,"markdown":s.guide.custom.text,
                 "filename":if s.guide.filename.is_empty() {"local.md"} else {&s.guide.filename},"guidance_revision":s.guide_rev}))
         }))
         .child(eyebrow("GLOBAL DEFAULTS"))

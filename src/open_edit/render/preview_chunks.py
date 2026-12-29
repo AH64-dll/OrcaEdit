@@ -1393,6 +1393,11 @@ def render_preview_chunks(
             if windows else (chunk_frames or max(1, round(fps_num / fps_den)))
         )
         profile = preview_chunk_profile(fps_num, fps_den)
+        if "monitor_size" in params:
+            width, height = params["monitor_size"]
+            if not all(type(x) is int and 16 <= x <= 960 and x % 2 == 0 for x in (width, height)):
+                raise PreviewChunkWorkerError("Invalid monitor size")
+            profile = profile.model_copy(update={"name":"monitor_range","width":width, "height":height})
         encoder_backend = (
             str(params["encoder"])
             if params.get("encoder") is not None

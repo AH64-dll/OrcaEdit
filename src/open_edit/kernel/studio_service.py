@@ -398,6 +398,7 @@ def commit_studio(project_path: str | Path, *, expected_revision: int, changes: 
                 check_operations(conn, [op for op in current_ops if op.edit_id in _status_changes], current_ops, object_changes, validate_source=False)
         return {'status': 'ok', 'graph_revision': actual, 'changed': False}
     store.append_many(operations, expected_revision=expected_revision, studio_changes=prepared,
+                      event_timelines=(current_timeline,resulting) if operations and not _status_changes else None,
                       author=author, request_id=request_id, action_label=label, receipt=receipt,
                       status_changes=_status_changes, reverted_targets=_reverted_targets, proposal_id=_proposal_id)
     return {'status': 'ok', **receipt, 'request_id': request_id}

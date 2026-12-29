@@ -80,8 +80,7 @@ def project_state(root: Path) -> dict:
             clips.append(
                 {
                     "id": c.clip_id,
-                    "name": c.label
-                    or (Path(asset.original_path).name if asset else "Graphics"),
+                    "name": c.label or (Path(asset.original_path).name if asset else "Graphics"),
                     "start": c.position_sec,
                     "length": c.out_point_sec - c.in_point_sec,
                     "source": c.in_point_sec,
@@ -120,9 +119,9 @@ def project_state(root: Path) -> dict:
         "defaults": guidance.read_defaults().model_dump(mode="json"),
         "context_version": guidance.compiled(root)["context_version"],
         "agent": connection.status(root),
-        "notes": review_threads.threads(root,timeline=timeline,project_id=store.project_id),
+        "notes": review_threads.threads(root, timeline=timeline, project_id=store.project_id),
         "objects": sorted(timeline.object_tracks),
-        "canvas": [(video and video.width) or 1920,(video and video.height) or 1080],
+        "canvas": [(video and video.width) or 1920, (video and video.height) or 1080],
     }
 
 
@@ -134,24 +133,15 @@ def edit(root: Path, req: dict) -> None:
     if action == "append":
         asset = assets.get(req["id"])
         if asset is None:
-            raise ValueError(
-                "Media unavailable. Refresh the project and import the file again."
-            )
+            raise ValueError("Media unavailable. Refresh the project and import the file again.")
         kind = "audio" if asset.type == "audio" else "video"
         track = next(
-            (
-                t
-                for t in timeline.tracks
-                if t.kind == kind and t.track_id != "video_graphics"
-            ),
+            (t for t in timeline.tracks if t.kind == kind and t.track_id != "video_graphics"),
             None,
         )
         end = (
             max(
-                (
-                    c.position_sec + c.out_point_sec - c.in_point_sec
-                    for c in track.clips
-                ),
+                (c.position_sec + c.out_point_sec - c.in_point_sec for c in track.clips),
                 default=0,
             )
             if track
@@ -163,9 +153,7 @@ def edit(root: Path, req: dict) -> None:
             "position_sec": end,
             "out_point_sec": 5.0 if asset.type == "image" else asset.duration_sec,
             "track_kind": kind,
-            "track_id": track.track_id
-            if track
-            else ("A1" if kind == "audio" else "V1"),
+            "track_id": track.track_id if track else ("A1" if kind == "audio" else "V1"),
         }
     else:
         clip = next(
@@ -185,12 +173,8 @@ def edit(root: Path, req: dict) -> None:
             else:
                 op.update(
                     kind="trim_clip",
-                    new_in_point_sec=point
-                    if action == "trim in"
-                    else clip.in_point_sec,
-                    new_out_point_sec=point
-                    if action == "trim out"
-                    else clip.out_point_sec,
+                    new_in_point_sec=point if action == "trim in" else clip.in_point_sec,
+                    new_out_point_sec=point if action == "trim out" else clip.out_point_sec,
                 )
         elif action == "move":
             op.update(
@@ -201,9 +185,7 @@ def edit(root: Path, req: dict) -> None:
         elif action == "mute":
             op.update(kind="set_clip_properties", muted=not clip.muted)
         elif action in ("remove", "ripple"):
-            op.update(
-                kind="remove_clip" if action == "remove" else "ripple_delete_clip"
-            )
+            op.update(kind="remove_clip" if action == "remove" else "ripple_delete_clip")
         else:
             raise ValueError("Unknown timeline command")
     commit_studio(
@@ -222,6 +204,7 @@ class Session:
         self.job = None
         self._play_dir = None
         self._last_preview = None
+        self._range_frame = 0
         self.voice = Voice()
         self._reader = None
         self._token = None
@@ -229,9 +212,11 @@ class Session:
         self.chat_host = None
         self._links = {}
         self._next_check = 0
+        self._last_focus = None
+        self._next_focus = 0
 
     def remember_links(self, state):
-        self._links = {a["id"]:a["online"] for a in state["assets"] if a["linked"]}
+        self._links = {a["id"]: a["online"] for a in state["assets"] if a["linked"]}
 
     def close_inbox(self):
         if self.chat_host:
@@ -241,9 +226,114 @@ class Session:
             self.inbox.profile.close()
             self.inbox = None
 
+    @staticmethod
+    def _range_reply(item, revision, n, d):
+        path, first, end = item
+        return dict(
+            preview=str(path),
+            preview_revision=revision,
+            preview_start=first * d / n,
+            preview_end=end * d / n,
+            message="Playing cached range",
+        )
+
+    async def _poll_project(self, root, req, rev):
+        if self.chat_host and self.chat_host.poll():
+            self.chat_host = None
+        if self.inbox:
+            try:
+                await self.inbox.tick()
+            except Exception:
+                self.close_inbox()
+                raise
+        # A held WAL reader avoids opening the graph and running migrations
+        # on every display tick. Read the committed revision, never mtimes.
+        if self._links:
+            import time
+
+            if time.monotonic() >= self._next_check:
+                self._next_check = time.monotonic() + 0.75
+                from open_edit.storage.assets import linked_source
+
+                if any(
+                    bool(linked_source(root / ".open_edit/assets", k)) != v for k, v in self._links.items()
+                ):
+                    self._last_preview = None
+                    state = project_state(root)
+                    self.remember_links(state)
+                    return {
+                        "project": state,
+                        "offline": not all(self._links.values()),
+                        "message": "Linked media changed. Check the media panel.",
+                    }
+        if "serial" in req:
+            meta = dict(
+                self._reader.execute(
+                    "SELECT key,value FROM project_meta WHERE key IN ('graph_revision',?)", (connection.KEY,)
+                )
+            )
+            agent = json.loads(meta.get(connection.KEY, "{}"))
+            if agent.get("mode") and rev == int(meta.get("graph_revision", 0)) and "time" in req:
+                import time
+
+                now = time.monotonic()
+                focus = (root, rev, req.get("id"), req["time"])
+                if self._last_focus != focus and now >= self._next_focus:
+                    try:
+                        save_editing_selection(
+                            root,
+                            expected_revision=rev,
+                            selected_ids=[req["id"]] if req.get("id") else [],
+                            annotation_ids=[],
+                            document_id=None,
+                            playhead_sec=req["time"],
+                        )
+                        if self.inbox:
+                            from open_edit.mcp.inbox import publish
+
+                            publish(
+                                self.inbox.folder / "focus.json",
+                                dict(graph_revision=rev, playhead_sec=req["time"], clip_id=req.get("id")),
+                            )
+                        self._last_focus = focus
+                        self._next_focus = now + 0.12
+                    except GraphRevisionConflict:
+                        return {"project": project_state(root)}
+
+            pending = [
+                p[0]
+                for p in self._reader.execute(
+                    "SELECT proposal_id FROM edit_proposals WHERE state='pending' ORDER BY rowid DESC"
+                )
+            ]
+            if (
+                rev == int(meta.get("graph_revision", 0))
+                and req.get("pending") == pending
+                and req["serial"] == agent.get("serial")
+            ):
+                return {}
+            return {"project": project_state(root), "message": "Project updated"}
+        inbox = get_edit_proposals(root)
+        if inbox["graph_revision"] == rev and req.get("pending") == [
+            p["proposal_id"] for p in inbox["proposals"]
+        ]:
+            return {}
+        return {"project": project_state(root), "message": "Project updated"}
+
     async def request(self, req: dict) -> dict:
         action = req["action"]
-        if self.job and (self.job.mode != "final" or action in ("open", "new", "export")) and action not in ("poll", "cancel", "disconnect", "stop"):
+        if (
+            self.job
+            and self.job.mode == "preview-chunks"
+            and action not in ("poll", "cancel", "disconnect", "stop")
+        ):
+            await self.service.cancel(self.root, self.job.job_id)
+            self.job = None
+        if (
+            self.job
+            and (self.job.mode != "final" or action in ("open", "new", "export"))
+            and action not in ("poll", "cancel", "disconnect", "stop")
+        ):
             raise ValueError("Finish or cancel the render first.")
         if action in ("open", "new"):
             path = Path(req["path"]).expanduser().resolve()
@@ -253,13 +343,9 @@ class Session:
                 path.mkdir(exist_ok=True)
                 _initialise_project(path)
             if (path / "edit_graph.db").exists():
-                raise ValueError(
-                    "Legacy or ambiguous project. Open a migrated copy instead."
-                )
+                raise ValueError("Legacy or ambiguous project. Open a migrated copy instead.")
             if not (path / ".open_edit/edit_graph.db").is_file():
-                raise ValueError(
-                    "Choose the project folder containing .open_edit/edit_graph.db."
-                )
+                raise ValueError("Choose the project folder containing .open_edit/edit_graph.db.")
             state = project_state(path)
             if self.root and self.root != path:
                 self.voice.finish(discard=True)
@@ -270,11 +356,16 @@ class Session:
             if self._reader is not None:
                 self._reader.close()
             import sqlite3
-            self._reader = sqlite3.connect(path/".open_edit/edit_graph.db", isolation_level=None)
+
+            self._reader = sqlite3.connect(path / ".open_edit/edit_graph.db", isolation_level=None)
             self.root = path
             self._last_preview = None
             self.remember_links(state)
-            if not self._token and state["agent"].get("host") in ("files","codex-chat") and state["agent"].get("mode"):
+            if (
+                not self._token
+                and state["agent"].get("host") in ("files", "codex-chat")
+                and state["agent"].get("mode")
+            ):
                 state["agent"]["mode"] = None
                 state["agent"]["reconnect"] = True
             return {"project": state, "choices": guidance.choices(), "message": "Project opened"}
@@ -283,22 +374,45 @@ class Session:
             raise ValueError("Open a project first.")
         rev = req.get("revision")
         if action in ("preview", "export"):
-            defaults = export_defaults(root)
+            snapshot = _project_snapshot(root)
+            defaults = export_defaults(root, snapshot=snapshot)
             if rev != defaults["graph_revision"]:
                 raise GraphRevisionConflict(rev, defaults["graph_revision"])
             settings = defaults["settings"]
             if action == "preview":
+                _, timeline, assets = snapshot
+                if any(
+                    c.asset_hash in assets
+                    and assets[c.asset_hash].linked
+                    and not assets[c.asset_hash].stored_path
+                    for track in timeline.tracks
+                    for c in track.clips
+                ):
+                    self._last_preview = None
+                    raise ValueError(
+                        "An original used by this timeline is offline or changed. Relink it first."
+                    )
                 if req.get("live") and os.environ.get("ORCA_LIVE", "1") == "1":
                     from open_edit.render.live_monitor import prepare_monitor
+
                     if self._play_dir is None:
-                        self._play_dir = tempfile.TemporaryDirectory(prefix="orca-play-", ignore_cleanup_errors=True)
-                    current, timeline, assets = _project_snapshot(root)
+                        self._play_dir = tempfile.TemporaryDirectory(
+                            prefix="orca-play-", ignore_cleanup_errors=True
+                        )
+                    current, timeline, assets = snapshot
                     if current != rev:
                         raise GraphRevisionConflict(rev, current)
                     # A monitor-only resource failure should leave the full
                     # compositor available for the same validated revision.
                     try:
-                        live = prepare_monitor(root, timeline, assets, Path(self._play_dir.name), settings, force_live=bool(req.get("interactive")))
+                        live = prepare_monitor(
+                            root,
+                            timeline,
+                            assets,
+                            Path(self._play_dir.name),
+                            settings,
+                            force_live=bool(req.get("interactive")),
+                        )
                     except (OSError, ValueError, KeyError, RuntimeError):
                         live = None
                     if live and open_store(root).graph_revision() == current:
@@ -316,13 +430,41 @@ class Session:
                         self._play_dir = tempfile.TemporaryDirectory(
                             prefix="orca-play-", ignore_cleanup_errors=True
                         )
-                    current, timeline, assets = _project_snapshot(root)
+                    current, timeline, assets = snapshot
                     if current != rev:
                         raise GraphRevisionConflict(rev, current)
                     path = source_preview(root, timeline, assets, Path(self._play_dir.name))
                     if path is not None and open_store(root).graph_revision() == rev:
                         self._last_preview = ((root, rev), path, path.stat().st_mtime_ns)
                         return {"preview": str(path), "message": "Playing original clip"}
+                if req.get("interactive"):
+                    from open_edit.render.range_review import parameters, artifacts
+
+                    n, d = settings["fps_num"], settings["fps_den"]
+                    last = round(timeline.duration_sec * n / d) - 1
+                    if last < 0:
+                        raise ValueError("Add media to the timeline first")
+                    frame = min(last, max(0, round(float(req.get("time", 0)) * n / d)))
+                    w, h = settings["width"], settings["height"]
+                    ratio = min(1, 640 / max(w, h))
+                    plan = dict(
+                        num=n,
+                        den=d,
+                        width=max(16, 2 * round(w * ratio / 2)),
+                        height=max(16, 2 * round(h * ratio / 2)),
+                    )
+                    params = parameters(plan, [frame])
+                    params["chunk_frames"] = max(1, round(3 * n / d))
+                    available = artifacts(root, rev, params, [frame])
+                    if available:
+                        return self._range_reply(available[frame], rev, n, d)
+                    if self.job:
+                        raise ValueError("Range preview waiting for active export")
+                    self._range_frame = frame
+                    self.job = self.service.enqueue(
+                        root.name, root, "preview-chunks", expected_revision=rev, params=params
+                    )
+                    return {"rendering": "preview", "message": "Preparing the visible range…"}
                 # Keep the sequence's aspect ratio and exact frame timebase.
                 # Prefer GPU encoding (with automatic CPU fallback) for fast HD previews.
                 width, height = settings["width"], settings["height"]
@@ -344,9 +486,7 @@ class Session:
                 )
                 if os.name == "nt" and req.get("cpu") and settings["quality"] == "standard":
                     settings["speed"] = "fast"
-                params = {
-                    "export": capture_export(root, rev, ExportSettings(**settings))
-                }
+                params = {"export": capture_export(root, rev, ExportSettings(**settings))}
             try:
                 if self.job:
                     raise ValueError("A rendered preview will be available after export")
@@ -367,11 +507,23 @@ class Session:
             return {"rendering": action}
         if action in ("poll", "cancel") and self.job:
             job_id = self.job.job_id
+            changes = {}
+            if self.job.mode == "preview-chunks" and action == "poll" and "revision" in req:
+                changes = await self._poll_project(root, req, rev)
+                if open_store(root).graph_revision() != self.job.graph_revision or changes.get("offline"):
+                    await self.service.cancel(root, job_id)
+                    self.job = None
+                    return {"superseded": True, "project": project_state(root), **changes}
             if action == "cancel":
                 await self.service.cancel(root, job_id)
             job = self.service.get(root, job_id)
             if job and job.status in ("running", "queued", "cancelling"):
-                return {"rendering": "preview" if job.mode == "proxy" else "export"}
+                changes = (
+                    await self._poll_project(root, req, rev)
+                    if action == "poll" and job.mode == "final"
+                    else changes
+                )
+                return {"rendering": "export" if job.mode == "final" else "preview", **changes}
             self.job = None
             if job and job.status == "cancelled":
                 return {"message": "Render cancelled"}
@@ -381,59 +533,32 @@ class Session:
                 or not job.output_path
                 or not Path(job.output_path).is_file()
             ):
-                raise ValueError(
-                    (job and job.error) or "Render did not produce a playable file."
-                )
+                raise ValueError((job and job.error) or "Render did not produce a playable file.")
             if job.mode == "final":
                 if not (job.result or {}).get("export_verification", {}).get("passed"):
                     raise ValueError("Export verification failed.")
                 return {
                     "export": job.output_path,
-                    "message": f"Verified export ({job.result.get('encoder', 'H.264')}) saved to " + job.output_path,
+                    "message": f"Verified export ({job.result.get('encoder', 'H.264')}) saved to "
+                    + job.output_path,
                 }
             if open_store(root).graph_revision() != job.graph_revision:
-                raise ValueError(
-                    "Timeline changed during preview. Refresh and render again."
+                raise ValueError("Timeline changed during preview. Refresh and render again.")
+            if job.mode == "preview-chunks":
+                from open_edit.render.range_review import artifacts
+
+                params = job.params
+                available = artifacts(root, job.graph_revision, params, [self._range_frame])
+                if not available:
+                    raise ValueError("Could not compose the requested range")
+                return self._range_reply(
+                    available[self._range_frame], job.graph_revision, params["fps_num"], params["fps_den"]
                 )
             path = Path(job.output_path)
             self._last_preview = ((root, job.graph_revision), path, path.stat().st_mtime_ns)
             return {"preview": job.output_path, "message": "Preview ready"}
         if action == "poll":
-            if self.chat_host and self.chat_host.poll():
-                self.chat_host = None
-            if self.inbox:
-                try:
-                    await self.inbox.tick()
-                except Exception:
-                    self.close_inbox()
-                    raise
-            # A held WAL reader avoids opening the graph and running migrations
-            # on every display tick. Read the committed revision, never mtimes.
-            if self._links:
-                import time
-                if time.monotonic() >= self._next_check:
-                    self._next_check = time.monotonic()+0.75
-                    from open_edit.storage.assets import linked_source
-                    if any(bool(linked_source(root/".open_edit/assets",k)) != v for k,v in self._links.items()):
-                        state = project_state(root)
-                        self.remember_links(state)
-                        return {"project":state, "offline":not all(self._links.values()), "message":"Linked media changed. Check the media panel."}
-            if "serial" in req:
-                meta = dict(self._reader.execute(
-                    "SELECT key,value FROM project_meta WHERE key IN ('graph_revision',?)", (connection.KEY,)))
-                agent = json.loads(meta.get(connection.KEY, "{}"))
-                pending = [p[0] for p in self._reader.execute(
-                    "SELECT proposal_id FROM edit_proposals WHERE state='pending' ORDER BY rowid DESC")]
-                if (rev == int(meta.get("graph_revision", 0)) and req.get("pending") == pending
-                        and req["serial"] == agent.get("serial")):
-                    return {}
-                return {"project": project_state(root), "message": "Project updated"}
-            inbox = get_edit_proposals(root)
-            if inbox["graph_revision"] == rev and req.get("pending") == [
-                p["proposal_id"] for p in inbox["proposals"]
-            ]:
-                return {}
-            return {"project": project_state(root), "message": "Project updated"}
+            return await self._poll_project(root, req, rev)
         if action.startswith("studio_"):
             from open_edit.desktop_studio import studio_request
 
@@ -441,7 +566,7 @@ class Session:
             if action == "studio_read":
                 return {"studio": result}
             return {"project": project_state(root), "message": result["message"]}
-        if action in ("record_voice","stop_voice","attach_voice","discard_voice","play_voice","dictate"):
+        if action in ("record_voice", "stop_voice", "attach_voice", "discard_voice", "play_voice", "dictate"):
             if action == "record_voice":
                 self.voice.start()
             elif action == "stop_voice":
@@ -451,33 +576,50 @@ class Session:
             elif action == "discard_voice":
                 self.voice.finish(discard=True)
             elif action == "play_voice":
-                self.voice.play(review_threads.attachment(root,req["id"]) if req.get("id") else self.voice.data)
+                self.voice.play(
+                    review_threads.attachment(root, req["id"]) if req.get("id") else self.voice.data
+                )
             elif action == "dictate":
-                return {"transcript":self.voice.transcript(),"message":"Review the transcript before saving"}
-            return {"voice":bool(self.voice.data),"recording":self.voice.recording,
-                    "message":"Recording · up to 60 seconds" if self.voice.recording else "Voice note updated"}
-        if action in ("note","reply_note","resolve","reopen","delete_note","assign","transcript"):
-            if action=="note":
+                return {
+                    "transcript": self.voice.transcript(),
+                    "message": "Review the transcript before saving",
+                }
+            return {
+                "voice": bool(self.voice.data),
+                "recording": self.voice.recording,
+                "message": "Recording · up to 60 seconds" if self.voice.recording else "Voice note updated",
+            }
+        if action in ("note", "reply_note", "resolve", "reopen", "delete_note", "assign", "transcript"):
+            if action == "note":
                 if self.voice.recording:
                     raise ValueError("Stop recording before saving")
-                review_threads.save(root,req,self.voice.data)
-                self.voice.data=None
+                review_threads.save(root, req, self.voice.data)
+                self.voice.data = None
             else:
-                review_threads.change(root,req)
+                review_threads.change(root, req)
             if self.inbox:
                 self.inbox.snapshot()
-            return {"project":project_state(root),"message":"Frame comments updated","voice":bool(self.voice.data)}
+            return {
+                "project": project_state(root),
+                "message": "Frame comments updated",
+                "voice": bool(self.voice.data),
+            }
         if action == "connect":
-            if req["format"]=="codex-chat":
+            if req["format"] == "codex-chat":
                 from open_edit.mcp.chat_host import executable
+
                 executable()
             self.close_inbox()
             self._token = connection.connect(root, req["mode"], req["format"], media=req.get("media", False))
             if req["format"] == "codex-chat":
-                return {"project":project_state(root),"message":"Codex ready. Send shares your request and project context."}
+                return {
+                    "project": project_state(root),
+                    "message": "Codex ready. Send shares your request and project context.",
+                }
             if req["format"] == "files":
                 from open_edit.mcp.inbox import Inbox
-                self.inbox = Inbox(root,self._token)
+
+                self.inbox = Inbox(root, self._token)
                 return {"project": project_state(root), "config": str(self.inbox.folder)}
             config = host_config(root, req["format"], bundled_skills=True, session_token=self._token)
             return {"project": project_state(root), "config": config}
@@ -490,28 +632,38 @@ class Session:
             if self.chat_host:
                 raise ValueError("Wait for the current reply or stop the agent first")
             state = connection.status(root)
-            if state.get("host")=="codex-chat" and not self._token:
+            if state.get("host") == "codex-chat" and not self._token:
                 raise ValueError("Reconnect Codex before sending")
-            save_editing_selection(root, expected_revision=rev, selected_ids=[req["id"]] if req.get("id") else [],
-                                   annotation_ids=[], document_id=None, playhead_sec=req["time"])
-            connection.post(root, req["text"], time_sec=req["time"], context_version=guidance.compiled(root)["context_version"])
+            save_editing_selection(
+                root,
+                expected_revision=rev,
+                selected_ids=[req["id"]] if req.get("id") else [],
+                annotation_ids=[],
+                document_id=None,
+                playhead_sec=req["time"],
+            )
+            connection.post(
+                root,
+                req["text"],
+                time_sec=req["time"],
+                context_version=guidance.compiled(root)["context_version"],
+            )
             if self.inbox:
                 self.inbox.snapshot()
-            if state.get("host")=="codex-chat":
+            if state.get("host") == "codex-chat":
                 from open_edit.mcp.chat_host import ChatHost
-                self.chat_host = ChatHost(root,self._token,req["text"])
+
+                self.chat_host = ChatHost(root, self._token, req["text"])
             return {"project": project_state(root), "message": "Request saved for connected agent"}
         if action in ("check_revert", "revert"):
-            result = revert_request(root, expected_revision=rev, request_id=req["id"], preview=action == "check_revert")
+            result = revert_request(
+                root, expected_revision=rev, request_id=req["id"], preview=action == "check_revert"
+            )
             if action == "check_revert" or not result["can_revert"]:
                 return {"inverse": result, "message": "Review the inverse before applying"}
             return {"project": project_state(root), "message": "Agent request undone"}
         if action == "config":
-            return {
-                "config": host_config(
-                    root, req["format"], review_first=True, bundled_skills=True
-                )
-            }
+            return {"config": host_config(root, req["format"], review_first=True, bundled_skills=True)}
         if action == "detail":
             return get_edit_proposals(root, proposal_id=req["id"])
         if action == "focus":
@@ -525,9 +677,11 @@ class Session:
             )
             return {"message": "Selection and playhead shared with the project agent"}
         message = "Saved"
-        if action in ("link","relink","collect","replace"):
+        if action in ("link", "relink", "collect", "replace"):
+            self._last_preview = None
             from open_edit.storage.assets import AssetStore
-            media = AssetStore(root/".open_edit/assets")
+
+            media = AssetStore(root / ".open_edit/assets")
             if action == "collect":
                 media.collect(req["id"])
                 message = "Original copied into project"
@@ -538,19 +692,24 @@ class Session:
                 item = media.link(req["path"])
                 current, timeline, assets = _project_snapshot(root)
                 clip = next(c for t in timeline.tracks for c in t.clips if c.clip_id == req["id"])
-                if item.type != assets[clip.asset_hash].type or (item.type!="image" and item.duration_sec < clip.out_point_sec):
+                if item.type != assets[clip.asset_hash].type or (
+                    item.type != "image" and item.duration_sec < clip.out_point_sec
+                ):
                     raise ValueError("Choose matching media long enough to cover the trim")
-                commit_studio(root,expected_revision=rev,changes=[],label="Replace selected source",
-                              ops=[dict(kind="replace_clip_source",clip_id=req["id"],new_asset_hash=item.asset_hash)])
+                commit_studio(
+                    root,
+                    expected_revision=rev,
+                    changes=[],
+                    label="Replace selected source",
+                    ops=[dict(kind="replace_clip_source", clip_id=req["id"], new_asset_hash=item.asset_hash)],
+                )
                 message = "Replaced selected clip. The previous source is preserved."
             else:
                 for file in req["paths"]:
                     media.link(file)
                 message = "Linked originals"
         elif action == "import":
-            result = ingest_local(
-                {"paths": req["paths"], "transcribe": False}, str(root)
-            )
+            result = ingest_local({"paths": req["paths"], "transcribe": False}, str(root))
             if result["status"] != "ok":
                 message = f"Imported {result.get('count', 0)}. " + str(
                     result.get("errors") or result.get("error")
@@ -558,12 +717,8 @@ class Session:
             else:
                 message = f"Imported {result['count']} files"
         elif action in ("approve", "reject"):
-            decide_proposal(
-                root, proposal_id=req["id"], decision=action, expected_revision=rev
-            )
-            message = (
-                "Proposal approved" if action == "approve" else "Proposal rejected"
-            )
+            decide_proposal(root, proposal_id=req["id"], decision=action, expected_revision=rev)
+            message = "Proposal approved" if action == "approve" else "Proposal rejected"
         elif action in ("undo", "redo"):
             open_store(root).history_step(action, rev)
         elif action == "defaults":
@@ -574,8 +729,11 @@ class Session:
             if not saved["remember"]:
                 saved["memory"] = ""
             if "skills" in req:
-                saved.update(skills=req["skills"], disabled_skills=req.get("disabled_skills", []),
-                             exclude_global=req.get("private", False))
+                saved.update(
+                    skills=req["skills"],
+                    disabled_skills=req.get("disabled_skills", []),
+                    exclude_global=req.get("private", False),
+                )
                 if saved["skill"] != "custom" or req.get("clear_custom"):
                     saved.update(skill="none", markdown="", filename="")
                 if req.get("markdown"):
@@ -585,7 +743,7 @@ class Session:
             save_guidance(root, req["guidance_revision"], Guidance(**saved))
         elif action != "refresh":
             edit(root, req)
-        if self.inbox and action in ("defaults","guidance","import","link","relink"):
+        if self.inbox and action in ("defaults", "guidance", "import", "link", "relink"):
             self.inbox.snapshot()
         state = project_state(root)
         self.remember_links(state)

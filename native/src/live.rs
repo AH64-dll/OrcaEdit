@@ -147,7 +147,11 @@ impl VideoReader {
             .map_err(|e| e.to_string())?;
         let mut pipe = child.stdout.take().ok_or("Missing monitor pipe")?;
         let (tx, rx) = mpsc::sync_channel(8);
-        let (p0_len, p1_len) = if nv12 { (w * h, w * h / 2) } else { (w * h * 4, 0) };
+        let (p0_len, p1_len) = if nv12 {
+            (w * h, w * h / 2)
+        } else {
+            (w * h * 4, 0)
+        };
         let pool = FramePool::new(p0_len, p1_len);
         let reader_pool = pool.clone();
         thread::spawn(move || {
@@ -298,6 +302,7 @@ fn hide_window(cmd: &mut Command) {
 }
 
 struct Playback {
+    decoder_limit: u64,
     video: VideoReader,
     sound: Option<AudioReader>,
     output: Option<AudioOutput>,
@@ -357,6 +362,7 @@ pub struct Live {
     fps: f64,
     pub playing: bool,
     generation: u64,
+    held_frame: Option<u64>,
     layers: Vec<(usize, Vec<u8>)>,
     ended: bool,
 }
@@ -435,6 +441,7 @@ impl Live {
             fps,
             playing: play,
             generation: 0,
+            held_frame: None,
             layers: vec![],
             ended: false,
         }
@@ -453,14 +460,32 @@ impl Live {
     // Schedules can change without replacing a byte of the source stream.
     // Keep the decoder, paused frame, audio device and clock in that case.
     pub fn reschedule(&mut self, plan: &Value) -> Result<bool, String> {
-        if self.plan == *plan { return Ok(true); }
-        if !self.plan["ffmpeg_live"].is_object() ||
-            ["ffmpeg_live", "ffmpeg_audio", "audio", "num", "den", "frames", "width", "height"]
-            .iter().any(|k| self.plan[*k] != plan[*k]) ||
-            (plan["audio"] == true && plan["ffmpeg_audio"].is_null() && plan["scene"] != self.plan["scene"]) {
+        if self.plan == *plan {
+            return Ok(true);
+        }
+        if !self.plan["ffmpeg_live"].is_object()
+            || [
+                "ffmpeg_live",
+                "ffmpeg_audio",
+                "audio",
+                "num",
+                "den",
+                "frames",
+                "width",
+                "height",
+            ]
+            .iter()
+            .any(|k| self.plan[*k] != plan[*k])
+            || (plan["audio"] == true
+                && plan["ffmpeg_audio"].is_null()
+                && plan["scene"] != self.plan["scene"])
+        {
             return Ok(false);
         }
-        let at = self.state.as_ref().map_or(self.start, |p| p.next.saturating_sub(1).max(p.start));
+        let at = self
+            .state
+            .as_ref()
+            .map_or(self.start, |p| p.next.saturating_sub(1).max(p.start));
         let mut gpu = GpuPipeline::from_plan(plan, plan["ffmpeg_live"]["captions_baked"] == true);
         gpu.sync_frame(plan, at)?;
         self.layers.clear();
@@ -470,13 +495,86 @@ impl Live {
         Ok(true)
     }
 
+    // An out-trim or audio edit need not re-decode a paused image. Keep it
+    // only if both schedules map that frame to exactly the same decoder input.
+    // On the next seek/play the fresh audio and frame limits take effect.
+    pub fn refresh_at(&mut self, plan: &Value, time: f64) -> Result<bool, String> {
+        if self.reschedule(plan)? {
+            return Ok(true);
+        }
+        let frame = (time * self.fps).round() as u64;
+        let at = self
+            .held_frame
+            .or_else(|| self.state.as_ref().and_then(|s| s.next.checked_sub(1)));
+        if self.ended
+            || (!self.playing && at != Some(frame))
+            || frame >= number(&plan["frames"]) as u64
+            || !self.plan["ffmpeg_live"].is_object()
+            || ["width", "height", "num", "den", "ffmpeg_live"]
+                .iter()
+                .any(|k| self.plan[*k] != plan[*k])
+        {
+            return Ok(false);
+        }
+        let mut gpu = GpuPipeline::from_plan(plan, plan["ffmpeg_live"]["captions_baked"] == true);
+        let frame = at.unwrap_or(frame);
+        gpu.sync_frame(plan, frame)?;
+        if self.playing {
+            let Some(s) = &mut self.state else {
+                return Ok(false);
+            };
+            let limit = number(&plan["frames"]) as u64;
+            if limit > s.decoder_limit
+                || self.frames == limit
+                || self.plan["audio"] != plan["audio"]
+                || self.plan["ffmpeg_live"]["seek_mode"] != "input"
+                || frame + 2 >= self.frames.min(limit)
+            {
+                return Ok(false);
+            }
+            if plan["audio"] == true {
+                let old = &self.plan["ffmpeg_audio"]["tail_key"];
+                let at = (s.start as f64 / self.fps * 48000.).round() as u64 + s.pushed;
+                let end = (limit as f64 / self.fps * 48000.).round() as u64;
+                let old_end = (self.frames as f64 / self.fps * 48000.).round() as u64;
+                if old.is_null()
+                    || old != &plan["ffmpeg_audio"]["tail_key"]
+                    || s.finished
+                    || at + 2400 >= end.min(old_end)
+                    || s.since.is_none()
+                {
+                    return Ok(false);
+                }
+                // Retain the audio device and queued samples. Start the new
+                // tail at the first unqueued sample, correctly timing its fade.
+                let sound = AudioReader::open(plan, at, end, 48000.)?;
+                if let Some(previous) = s.sound.replace(sound) {
+                    thread::spawn(move || drop(previous));
+                }
+            }
+        }
+        self.layers.clear();
+        sync_active_layers(plan, &mut self.layers, frame);
+        self.gpu = gpu;
+        self.plan = plan.clone();
+        self.frames = number(&plan["frames"]) as u64;
+        if !self.playing {
+            self.state = None;
+            self.held_frame = Some(frame);
+            self.start = frame;
+        }
+        Ok(true)
+    }
+
     pub fn follow(&mut self, time: f64) {
         if let Some(state) = &mut self.state {
-            state.paused_target = ((time * self.fps).round() as u64).clamp(state.start, self.frames.saturating_sub(1));
+            state.paused_target = ((time * self.fps).round() as u64)
+                .clamp(state.start, self.frames.saturating_sub(1));
         }
     }
 
     pub fn seek(&mut self, time: f64, fast: bool) {
+        self.held_frame = None;
         self.ended = false;
         self.playing = false;
         let target = ((time * self.fps).round() as u64).min(self.frames.saturating_sub(1));
@@ -505,6 +603,7 @@ impl Live {
     }
 
     pub fn toggle(&mut self) {
+        self.held_frame = None;
         self.ended = false;
         if self.playing {
             if let Some(s) = &mut self.state {
@@ -536,6 +635,7 @@ impl Live {
             }
             let video = VideoReader::open(&self.plan, self.start, self.frames, self.fps)?;
             let mut playback = Playback {
+                decoder_limit: self.frames,
                 video,
                 sound: None,
                 output: None,
@@ -562,7 +662,7 @@ impl Live {
         }
         let mut buffered = true;
         if self.playing
-            && let (Some(out), Some(audio)) = (&s.output, &s.sound)
+            && let (Some(out), Some(audio)) = (&s.output, &mut s.sound)
         {
             out.set_volume(volume);
             while !s.finished
@@ -583,6 +683,27 @@ impl Live {
                         }
                         s.finished = true;
                     }
+                }
+            }
+            // AAC and video durations often differ by a fraction of a second.
+            // The device clock stops at the last submitted sample. Pad a
+            // successfully decoded short stream through the last video frame
+            // (plus one device buffer) so it cannot strand the playhead.
+            if s.finished {
+                if let Some(status) = audio.child.try_wait().map_err(|e| e.to_string())?
+                    && !status.success()
+                {
+                    return Err("Preview audio decoder failed".into());
+                }
+                let end = ((self.frames - s.start) as f64 / self.fps * 48000.).ceil() as u64 + 1920;
+                while s.pushed < end
+                    && out.free_bytes() >= 1920
+                    && s.pushed.saturating_sub(out.heard_frames()) < 12000
+                {
+                    if out.push_bytes(&[0u8; 1920]).ok() != Some(1920) {
+                        return Err("Audio tail buffer failed".into());
+                    }
+                    s.pushed += 480;
                 }
             }
             // OS accepted_frames() stays zero until play starts. Count the
@@ -701,6 +822,7 @@ impl Live {
 
     pub fn needs_tick(&self) -> bool {
         !self.ended
+            && self.held_frame.is_none()
             && (self.playing
                 || self
                     .state
@@ -716,7 +838,10 @@ mod tests {
     #[test]
     #[ignore = "requires playback fixture"]
     fn update_during_play_and_pause() {
-        let mut plan: Value = serde_json::from_slice(&std::fs::read(std::env::var("ORCA_LIVE_FIXTURE").unwrap()).unwrap()).unwrap();
+        let mut plan: Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("ORCA_LIVE_FIXTURE").unwrap()).unwrap(),
+        )
+        .unwrap();
         let mut current = Live::new(plan.clone(), 1.2, true);
         let start = Instant::now();
         while current.tick(0.).unwrap().is_none() {
@@ -741,6 +866,92 @@ mod tests {
         assert_eq!(current.generation, generation);
         plan["frames"] = Value::from(120);
         assert!(!current.reschedule(&plan).unwrap());
+    }
+
+    // Exercise the real decoder, audio clock, renderer, GPU readback and timed
+    // layers. This checks compositor deadlines, independent of display refresh.
+    #[test]
+    #[ignore = "requires ORCA_LIVE_FIXTURE and a GPU"]
+    fn rendered_playback() {
+        use rune::{
+            Env, Runtime,
+            render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer},
+        };
+        let plan: Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("ORCA_LIVE_FIXTURE").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let (w, h) = (
+            number(&plan["width"]) as u32,
+            number(&plan["height"]) as u32,
+        );
+        let gpu = Gpu::try_new(rune::gpu::Instance::default(), None).unwrap();
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.set_sync_element_shaders(true);
+        let target = Offscreen::new(&gpu.device, w, h);
+        let mut rt = Runtime::new(
+            Live::new(plan, 0., false),
+            |s, _| rune::col().w_full().h_full().child(s.view()),
+            (w as f32, h as f32),
+            Env {
+                scale: 1.,
+                system_dark: true,
+            },
+        );
+        while rt.state.needs_tick() {
+            if rt.state.tick(0.).unwrap().is_none() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        rt.frame(0.);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        assert_eq!(target.read(&gpu.device).len(), (w * h * 4) as usize);
+        rt.state.toggle();
+        let fps = rt.state.fps;
+        let duration = rt.state.frames as f64 / fps;
+        let mut generation = rt.state.generation;
+        let mut max_late = 0_f64;
+        let mut late = 0;
+        let mut timed = 0;
+        let mut audio = false;
+        let start = Instant::now();
+        while rt.state.playing && start.elapsed().as_secs_f64() < duration + 15. {
+            rt.state.tick(0.).unwrap();
+            if rt.state.generation == generation {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            rt.invalidate();
+            rt.frame(1. / fps);
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+            let pixels = target.read(&gpu.device);
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            timed += usize::from(!rt.state.layers.is_empty());
+            if let Some(state) = &rt.state.state
+                && let Some(out) = &state.output
+            {
+                audio = true;
+                let delay = out.heard_duration().as_secs_f64()
+                    - (state.next - 1 - state.start) as f64 / fps;
+                max_late = max_late.max(delay);
+                late += u64::from(delay > 0.040);
+            }
+            generation = rt.state.generation;
+            if generation.is_multiple_of(1800) {
+                println!(
+                    "rendered {generation} in {:?}, late {late}",
+                    start.elapsed()
+                );
+            }
+        }
+        println!(
+            "rendered={generation}/{} elapsed={:.3}s max_audio_lead_ms={:.1} late_over_40ms={late} caption_frames={timed}",
+            rt.state.frames,
+            start.elapsed().as_secs_f64(),
+            max_late * 1000.
+        );
+        assert!(!rt.state.playing && timed > 0 && audio);
+        assert!(generation * 100 > rt.state.frames * 99);
     }
 
     #[test]
