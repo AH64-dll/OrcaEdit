@@ -11,10 +11,12 @@ from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 
-# Stem → filename (without path)
+# Stem → filename (without path). Includes Orca Editor aliases alongside legacy open-edit stems.
 SKILL_FILES: dict[str, str] = {
     "open-edit-mcp": "open-edit-mcp.md",
     "open-edit-mcp-reference": "open-edit-mcp-reference.md",
+    "orca-editor-mcp": "open-edit-mcp.md",
+    "orca-editor-mcp-reference": "open-edit-mcp-reference.md",
     "tool_surface": "tool_surface.md",
     "edit-planning": "edit-planning.md",
     "remotion_motion": "remotion_motion.md",
@@ -27,7 +29,7 @@ SKILL_FILES: dict[str, str] = {
     "README": "README.md",
 }
 
-# Exposed over MCP resources / prompts (keep the set useful for hosts).
+# Exposed over MCP resources / prompts (keep the set useful and deduplicated for hosts).
 MCP_SKILL_STEMS: tuple[str, ...] = (
     "open-edit-mcp",
     "open-edit-mcp-reference",
@@ -43,6 +45,7 @@ MCP_SKILL_STEMS: tuple[str, ...] = (
 )
 
 RESOURCE_URI_PREFIX = "open-edit://skills/"
+ORCA_RESOURCE_URI_PREFIX = "orca-editor://skills/"
 
 
 def skills_dir(env: dict[str, str] | None = None) -> Path | None:
@@ -120,10 +123,11 @@ def resource_uri(stem: str) -> str:
 
 
 def stem_from_uri(uri: str) -> str | None:
-    if not uri.startswith(RESOURCE_URI_PREFIX):
-        return None
-    stem = uri[len(RESOURCE_URI_PREFIX) :].strip("/")
-    return stem if stem in SKILL_FILES else None
+    for prefix in (ORCA_RESOURCE_URI_PREFIX, RESOURCE_URI_PREFIX):
+        if uri.startswith(prefix):
+            stem = uri[len(prefix) :].strip("/")
+            return stem if stem in SKILL_FILES else None
+    return None
 
 
 @lru_cache(maxsize=1)

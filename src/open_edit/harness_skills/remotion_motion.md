@@ -1,21 +1,19 @@
-# Legacy Remotion migration
+---
+name: orca-editor-remotion-migration
+description: >-
+  Migration-only checklist for porting legacy Remotion compositions in Orca Editor
+  to native HyperFrames HTML/CSS/JS.
+---
 
-Remotion is migration-only. New motion graphics must use the native
-`hyperframes_native` guide and `add_hyperframes_overlay` operation.
+# Orca Editor — Legacy Remotion Migration
 
-When migrating an existing Remotion composition:
+Remotion is compatibility/migration-only. Author new motion graphics using
+[`hyperframes_native.md`](hyperframes_native.md) (`add_hyperframes_overlay`) or Orca’s editable
+JSX graphics worker (`mode=graphics`). Never emit new `AddRemotionCompositionOp` entries.
 
-1. Inspect timing, props, assets, alpha intent, and visual behavior.
-2. Author equivalent HTML/CSS/JavaScript under project-managed HyperFrames composition files.
-3. Preserve timeline position and duration.
-4. Run HyperFrames lint and render.
-5. Compare representative frames and A/V timing against legacy output.
-6. Keep legacy graph operation until parity passes.
+## Migration Checklist
 
-Do not create new `AddRemotionCompositionOp` entries. Do not delete old
-Remotion source or graph operations before migration evidence exists.
-
-Remotion render paths remain host-only during compatibility migration. Never
-run Remotion or HyperFrames from `run_script`.
-
-See `skills/hyperframes_native.md` for native contract.
+1. Inspect legacy timing, props, assets, and alpha intent.
+2. Recreate as seek-safe HTML/CSS/JS in project-managed HyperFrames files preserving position and duration.
+3. Lint, render, and verify frame + A/V parity against legacy output.
+4. Retain the legacy graph op until parity passes. Never invoke Remotion or HyperFrames inside `run_script`.

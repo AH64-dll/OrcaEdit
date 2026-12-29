@@ -1,50 +1,27 @@
-# Open Edit harness skills
+# Orca Editor Agent Skills
 
-Markdown skills for **any** agent host that drives Open Edit (MCP, built-in
-serve agent, Claude Code, Cursor, custom loops). Prefer these files over
-exploring `open_edit/**` source.
+Token-efficient playbooks for any agent host driving **Orca Editor** over MCP.
+Prefer these guides and `query_project(query="describe")` over reading `open_edit/**` source.
 
-In the Orca Rune distribution this directory is the source for the bundled
-skills. The native editor copies a review-first configuration for the open
-project. Start with `get_editing_context`, read `get_pending_notes`, then
-use `describe` to check which operations this connection accepts.
+## Routing (load only what the active task needs)
 
-## Start here
-
-| Skill | File | When to load |
+| Skill | File | Load when |
 |---|---|---|
-| **MCP playbook** | [`open-edit-mcp.md`](open-edit-mcp.md) | Every editing / render session |
-| MCP reference | [`open-edit-mcp-reference.md`](open-edit-mcp-reference.md) | Timeline IR / `run_script` details |
+| **MCP Playbook** | [`open-edit-mcp.md`](open-edit-mcp.md) | Start of any editing or render session |
+| MCP Reference | [`open-edit-mcp-reference.md`](open-edit-mcp-reference.md) | Exact JSON payloads, IR ops, or `run_script` |
+| Tool Surface | [`tool_surface.md`](tool_surface.md) | Unfamiliar query/edit/tracking/graphics ops |
+| Edit Planning | [`edit-planning.md`](edit-planning.md) | Transcript-first cutting, pacing, grading |
+| Review Notes | [`review-notes.md`](review-notes.md) | Acting on human timeline notes (`Mark for AI`) |
+| QC Standards | [`qc-standards.md`](qc-standards.md) | Interpreting `qc_report` or render failures |
+| Style Memory | [`style-memory.md`](style-memory.md) | Reading or pinning user taste preferences |
+| Effects & Free-Form | [`freeform_and_effects.md`](freeform_and_effects.md) | GPU-fast vs MLT effects or `RawMltXmlOp` |
+| HyperFrames Graphics | [`hyperframes_native.md`](hyperframes_native.md) | Native HTML/CSS/JS overlays & animations |
+| Legacy Remotion | [`remotion_motion.md`](remotion_motion.md) | Porting existing Remotion clips only |
+| Asset Catalog | [`asset_catalog_guide.md`](asset_catalog_guide.md) | Stock/SFX triggers, LUFS targets, blend modes |
 
-## Planning & QC
+## Loading & Token Discipline
 
-| Skill | File |
-|---|---|
-| Edit planning | [`edit-planning.md`](edit-planning.md) |
-| Asset catalog & effects | [`asset_catalog_guide.md`](asset_catalog_guide.md) |
-| Tool surface (long) | [`tool_surface.md`](tool_surface.md) |
-| Style memory | [`style-memory.md`](style-memory.md) |
-| Review notes | [`review-notes.md`](review-notes.md) |
-| Legacy Remotion migration | [`remotion_motion.md`](remotion_motion.md) |
-| Native HyperFrames route | [`hyperframes_native.md`](hyperframes_native.md) |
-| Free-form / effects | [`freeform_and_effects.md`](freeform_and_effects.md) |
-| QC standards | [`qc-standards.md`](qc-standards.md) |
-
-## How hosts should load them
-
-1. **Filesystem:** read this directory (`OPEN_EDIT_SKILLS_DIR` overrides path).
-2. **MCP resources:** `open-edit://skills/open-edit-mcp`,
-   `open-edit://skills/review-notes`, etc.
-3. **MCP prompts:** `open-edit-playbook`, `open-edit-reference`,
-   `open-edit-review-notes`, `open-edit-style-memory`, …
-4. **MCP instructions:** initialization provides a short workflow and links
-   to these resources. Load the guide needed for the current operation;
-   full playbooks are not inserted into every session's startup context.
-
-Python helper: `open_edit.mcp.skills.load_skill("open-edit-mcp")`.
-
-## Not agent skills
-
-Python modules under `open_edit/agent/skills/` (e.g. `silence_cutter.py`) are
-**runtime libraries** called by tools — not docs for the LLM. Do not read them
-to discover the tool API; use the MCP tools + this folder instead.
+1. Start every session with `query_project(query="get_editing_context", params={"view": "brief"})`.
+2. Call `query_project(query="describe", params={"name": "<op>"})` for exact parameter schemas instead of loading long docs or grepping source.
+3. Access via MCP resources (`orca-editor://skills/<stem>` or `open-edit://skills/<stem>`), MCP prompts, or `OPEN_EDIT_SKILLS_DIR`.
+4. Do not read `open_edit/agent/skills/*.py` — those are runtime libraries, not agent docs.

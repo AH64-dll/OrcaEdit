@@ -1,52 +1,50 @@
-# Open Edit
+---
+name: orca-editor-mcp
+description: >-
+  Core Orca Editor MCP playbook: profile detection (review-first vs direct),
+  token-saving read/edit/render loop, GPU fast-path rules, and atomic revisions.
+---
 
-Choose the edits; Open Edit handles media processing, timing and project storage.
-The server is pinned to one project and needs no provider API key.
+# Orca Editor MCP Playbook
 
-Check the connection's advertised tools first. On a review-first connection,
-use `query_project` for the available local reads and `edit_project` with
-`operation="propose_studio_changes"` to stage supported changes. Only the
-human can approve them. Direct, script, import, and render recipes below
-are not available on that connection. Use `query_project` with
-`query="describe"` to discover its actual choices.
+You make editorial decisions; **Orca Editor** handles media decoding, timeline state,
+GPU compositing, and verified export. Each server is pinned to one project and needs no API key.
 
-A trusted direct connection has six composable tools:
+## 1. Check Connection Profile First
 
-- `query_project`: state, media and capability help.
-- `edit_project`: direct edits or atomic batches.
-- `run_script`: trusted Python for complex IR edits.
-- `trigger_render`: range previews and final export.
-- `get_render_job`: status and optional diagnostics.
-- `cancel_render_job`: stop obsolete work.
+Inspect advertised tools before planning:
 
-Inspect only the information the task needs. `get_editing_context` gives selected
-clips, timed marks, a selected video region and the graph revision.
-`list_assets` gives compact media metadata. `inspect_media` returns a timestamped
-contact sheet and range transcript; narrow the source range to investigate an
-event, use more frames for detail, or set frames=0 for text only. Visual samples
-are cached by source identity. Uniform samples are not scene boundary detection.
+- **Review-first** (default copied from Orca Editor’s *Guide & review* / *Agent* panel): only
+  `query_project` and `edit_project(operation="propose_studio_changes")` are available. Stage
+  labeled proposals; the human approves or rejects in Orca. Direct edits, `run_script`, and
+  `trigger_render` are unavailable.
+- **Direct** (trusted local): 6 tools — `query_project`, `edit_project`, `run_script`,
+  `trigger_render`, `get_render_job`, `cancel_render_job`.
 
-Use `query_project` with query=`describe`, params={name:"trim_clip"} to fetch
-operation parameters. Omit name for available capabilities; name="ir" lists the
-Python editing API. Specialized help loads only when requested.
+## 2. Token-Saving Workflow (Minimal Calls)
 
-Edit directly, or use operation=`apply_studio_changes` with expected_revision,
-changes, ops and label to commit related edits as one undoable action. On a stale
-revision, inspect the changed state before retrying. Undo/Redo operate on actions;
-media remains available for reopening and recovery.
+1. **One cheap snapshot:** call `query_project(query="get_editing_context", params={"view": "brief"})`
+   for current `revision`, selection, timed marks, and counts. Call `list_assets` only when you need
+   asset hashes/durations; call `get_pending_notes` when acting on user notes.
+2. **Schema on demand:** call `query_project(query="describe", params={"name": "<op>"})` (or omit
+   `name` to list capabilities; `name="ir"` for Python IR API). Never read source files to guess params.
+3. **Narrow visual reads:** use `inspect_media` on the exact `[start_sec, end_sec]` window; pass
+   `frames=0` when transcript text alone answers the question.
+4. **Batch mutations:** prefer one atomic `apply_studio_changes` (or `propose_studio_changes`) with
+   `expected_revision`, `label`, `changes`, and `ops` over many single-op calls. On `stale_revision`,
+   re-read `get_editing_context` before retrying — never replay stale batches unchanged.
+5. **Avoid redundant renders:** Orca’s native UI streams live 1080p NV12 preview for standard cuts,
+   multitrack overlays, captions, and GPU effects. Only call `trigger_render` when you need a
+   review artifact (`preview-chunks` for dirty ranges, `proxy` for full timeline) or delivery (`final`).
 
-`trigger_render` with mode=`preview-chunks` and ranges=[{start_sec,end_sec}] checks
-only relevant dirty timeline ranges. Unchanged chunks stay cached.
-Mode=`proxy` is a whole-file preview. Video and audio artifacts are independent;
-playback uses sequential chunks and keeps the checked same-range fallback while updating. Mode=`final`
-exports original media at full quality. Poll the returned job_id and verify the
-completed result before reporting an export. The application handles rendering;
-there is no mandatory full proxy render between edits.
+## 3. Fast Render & Verification Rules
 
-Editable titles, shapes and animation use the graphics worker. Advanced HTML
-and legacy Remotion engines are optional compatibility paths. Existing graphs
-remain replayable. Keep scene timing and audio synchronization inside the engine.
-
-Optional specialized queries (transcription, silence_cuts suggestions, object
-tracking, stock media, style preferences) are available through capability help.
-Use whichever improves the requested edit; no fixed editing sequence is required.
+- `trigger_render` defaults to `wait=false` and returns `job_id`. Poll `get_render_job` and check
+  `qc_report.passed` and `qc_report.complete` before reporting success.
+- **GPU fast path:** `brightness`, `contrast`, `saturation`, `color_grade`, `curves`, `colorbalance`,
+  captions, multitrack overlays, and `volume`/`gain`/`afade` run on Orca’s direct GPU/FFmpeg path.
+  MLT-only ops (`eq`, `panner`, `delay`, `RawMltXmlOp`) fall back cleanly to MLT.
+- **Graphics:** use the editable JSX graphics worker (`mode=graphics` + `commit_graphics`) or native
+  HyperFrames (`add_hyperframes_overlay`). Treat Remotion as legacy migration only.
+- **Retry vs error:** `{"status": "retry"}` means background transcription/analysis is running — wait
+  briefly and retry; never hand-roll `ffmpeg silencedetect`.

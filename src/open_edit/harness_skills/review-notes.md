@@ -1,57 +1,24 @@
 ---
-name: review-notes
+name: orca-editor-review-notes
 description: >-
-  Place, edit, delete, and act on Open Edit timeline review notes from the
-  Review Studio UI or MCP. Use when the user asks the agent to fix something
-  at a timecode, including audio-targeted notes.
+  Read and act on Orca Editor timeline review notes ("Mark for AI" / audio notes)
+  via get_pending_notes without exploring source code.
 ---
 
-# Review notes
+# Orca Editor — Review Notes
 
-Review notes are the human → agent feedback channel. The UI writes them;
-MCP agents read them with `query_project` / `get_pending_notes` and apply
-fixes with `edit_project` / `run_script`.
+Timeline notes are the human → agent feedback channel created in Orca Editor’s
+**Guide & review** (Aero) or **Agent** (Minimal) desk (`Mark for AI` / audio notes).
 
-## Do not explore source
+## Workflow
 
-Use tools. Notes live in the project `notes.db` and are already exposed.
+1. Read pending notes: `query_project({"query": "get_pending_notes", "params": {}})` (server injects `project_id`).
+2. Each note gives `text`, `anchor.t_start`, `anchor.t_end`, `anchor.track_kind` (`video`|`audio`|`any`), and optional `anchor.track_id`.
+3. Apply the smallest targeted edit at `t_start` using `edit_project` (`propose_studio_changes` on review-first, `apply_studio_changes` or pillar ops on direct). Prefer audio ops when `track_kind=audio` and the note is about sound, but follow the text if it spans picture and audio.
+4. On direct connections, refresh only the dirty range via `preview-chunks` (or `proxy`) if visual review is needed.
 
-## Read pending notes
+## Rules
 
-```json
-{ "query": "get_pending_notes", "params": {} }
-```
-
-Each note includes:
-
-- `text` — what the reviewer wants changed
-- `anchor.t_start` / `anchor.t_end` — timeline seconds
-- `anchor.track_kind` — `video` | `audio` | `any`
-- `anchor.track_id` — optional concrete track id
-
-`track_kind` is a hint about where the reviewer was looking. You may still
-change **either** audio or picture from the same note when the text asks for
-it. Prefer audio ops when `track_kind=audio` and the note is about sound.
-
-## UI capabilities (Review Studio)
-
-- **Add note** at playhead (`Note`)
-- **Add audio note** at playhead (`Audio note`) or double-click an audio track
-- **Edit** / **Delete** notes from the Notes modal
-- Notes appear as timeline markers (audio notes are green)
-
-## Agent workflow
-
-1. `get_pending_notes`
-2. For each note: seek mentally to `t_start`, apply the smallest edit that
-   satisfies the text
-3. Prefer structured `edit_project` ops; use `run_script` only when needed
-4. Re-render proxy / preview-chunks so the Review Studio can verify
-5. Do not invent notes; only act on pending ones unless the user says otherwise
-
-## Editing / deleting notes
-
-Harnesses and the Review UI may PATCH / DELETE
-`/api/projects/{id}/notes/{note_id}`. Agents normally **act** on notes rather
-than editing them. If a note is wrong or obsolete, the user deletes it in the
-UI; do not silently dismiss pending notes.
+- Do not read `notes.db` or source files — use `get_pending_notes`.
+- Act only on pending notes unless the user explicitly asks otherwise.
+- Never silently delete or dismiss notes; if a note looks obsolete, flag it for the user to remove in Orca.

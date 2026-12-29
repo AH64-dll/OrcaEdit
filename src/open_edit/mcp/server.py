@@ -197,30 +197,30 @@ def build_server(project_path: Path, *, review_first: bool = False):
             prompt(
                 name="open-edit-playbook",
                 description=(
-                    "Load the Open Edit MCP playbook (tools, when to use them, "
-                    "recipes). Prefer this over exploring source code."
+                    "Load the Orca Editor MCP playbook (profiles, token-saving loop, "
+                    "GPU fast path). Prefer this over exploring source code."
                 ),
             ),
             prompt(
                 name="open-edit-reference",
                 description=(
-                    "Load IR / run_script recipes for timeline construction (reference only in review-first)."
+                    "Load Orca Editor IR / run_script recipes (reference only in review-first)."
                     if review_first
-                    else "Load IR / run_script recipes for timeline construction."
+                    else "Load Orca Editor IR / run_script recipes for timeline construction."
                 ),
             ),
             prompt(
                 name="open-edit-style-memory",
                 description=(
-                    "Capture and reuse user style preferences "
+                    "Orca Editor style memory: read, confirm, and pin user taste "
                     "(get_style_profile, capture_style_hint, pins)."
                 ),
             ),
             prompt(
                 name="open-edit-review-notes",
                 description=(
-                    "Read/act on timeline review notes (including audio-targeted "
-                    "notes). Prefer get_pending_notes over exploring source."
+                    "Read and act on Orca Editor timeline review notes "
+                    "(get_pending_notes / Mark for AI)."
                 ),
             ),
             prompt(
@@ -230,7 +230,7 @@ def build_server(project_path: Path, *, review_first: bool = False):
             prompt(
                 name="open-edit-edit-planning",
                 description=(
-                    "Edit planning playbook: silence, music, SFX, narrative order."
+                    "Orca Editor edit planning: transcript-first cuts, pacing, grading."
                 ),
             ),
         ]
@@ -240,11 +240,17 @@ def build_server(project_path: Path, *, review_first: bool = False):
         del arguments  # no prompt args yet
         stem_map = {
             "open-edit-playbook": "open-edit-mcp",
+            "orca-editor-playbook": "open-edit-mcp",
             "open-edit-reference": "open-edit-mcp-reference",
+            "orca-editor-reference": "open-edit-mcp-reference",
             "open-edit-style-memory": "style-memory",
+            "orca-editor-style-memory": "style-memory",
             "open-edit-review-notes": "review-notes",
+            "orca-editor-review-notes": "review-notes",
             "open-edit-tool-surface": "tool_surface",
+            "orca-editor-tool-surface": "tool_surface",
             "open-edit-edit-planning": "edit-planning",
+            "orca-editor-edit-planning": "edit-planning",
         }
         stem = stem_map.get(name)
         if stem is None:
@@ -254,7 +260,7 @@ def build_server(project_path: Path, *, review_first: bool = False):
         except FileNotFoundError as exc:
             raise ValueError(f"Prompt resource not available: {name}") from exc
         return get_prompt_result(
-            description=f"Open Edit skill: {stem}",
+            description=f"Orca Editor skill: {stem}",
             messages=[
                 prompt_message(
                     role="user",

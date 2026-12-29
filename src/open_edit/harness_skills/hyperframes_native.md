@@ -1,50 +1,28 @@
 ---
-name: hyperframes_native
-description: Route Open Edit motion graphics and render decisions through native HyperFrames HTML/CSS/JS contracts.
+name: orca-editor-hyperframes
+description: >-
+  Native HyperFrames HTML/CSS/JS motion graphics contract and render routing for Orca Editor.
 ---
 
-# HyperFrames native guide
+# Orca Editor — HyperFrames Native Graphics
 
-Use this guide for new motion graphics, preview chunks, and final renders.
+Use native HyperFrames HTML/CSS/JS overlays (`add_hyperframes_overlay`) or the editable JSX
+graphics worker (`mode=graphics` + `commit_graphics`) for new motion graphics. Do not create new
+Remotion compositions.
 
-## Route
+## Composition Contract
 
-1. Read `skills/open-edit-mcp.md`.
-2. Query project state with `query_project`.
-3. Use `edit_project` for timeline edits.
-4. Use native HyperFrames HTML composition operations for new graphics.
-5. Use `trigger_render` with `preview-chunks` for dirty-range review.
-6. Use `trigger_render` with `proxy` for full-cut review artifact.
-7. Use `trigger_render` with `final` only after review approval.
-8. Poll non-blocking jobs with `get_render_job`.
+Root element declares: `data-composition-id`, `data-start`, `data-duration`, `data-width`,
+`data-height`, `data-fps`. Timed children use `class="clip"`, stable `id`, `data-start`,
+`data-duration`, `data-track-index`.
 
-## Native composition contract
+- Register seekable motion in `window.__timelines` (or `data-no-timeline` for static cards).
+- Use seek-safe CSS/WAAPI/GSAP with non-linear easing (never wall-clock `setInterval`/`Date.now`).
+- Pass structured JSON `variables` to `add_hyperframes_overlay` (injected as `window.__open_edit_vars_<overlayId>`).
+- Keep local media inside project-managed composition assets and run HyperFrames lint before render.
 
-HyperFrames projects use HTML/CSS/JavaScript, not React or JSX. A composition root declares:
+## Render & Token Rules
 
-- `data-composition-id`
-- `data-start`
-- `data-duration`
-- `data-width`
-- `data-height`
-- `data-fps`
-
-Timed elements use `class="clip"`, stable `id`, `data-start`, `data-duration`, and `data-track-index`. Register seekable animation in `window.__timelines`, or add `data-no-timeline` for static content. Run HyperFrames lint before render.
-
-Use seek-safe CSS, WAAPI, GSAP, or another supported adapter. Avoid wall-clock-only animation. Keep local media paths inside project-managed composition assets.
-
-## Remotion migration
-
-Existing `add_remotion_composition` graph operations are migration inputs. Do not create new Remotion compositions. Inspect legacy source only when porting it to HTML. Preserve composition UID, timing, track, props, and alpha intent in the migration record. Do not delete legacy operations until converted output passes frame-parity tests.
-
-## Render architecture
-
-- HyperFrames owns HTML/CSS/JS graphics capture and its MP4/MOV/PNG output.
-- MLT remains the base timeline/audio compositor during migration.
-- FFmpeg remains the final mux/composite boundary until HyperFrames A/V parity is proven.
-- GPU encoding is host-worker only. Use the render worker for HyperFrames, Chrome, FFmpeg, and GPU execution.
-- Preview and final use separate profiles and caches. Preview invalidates dirty ranges; final uses canonical original assets.
-
-## Token rule
-
-Do not search the repository for HyperFrames APIs. Load this guide, then only the architecture map and the files named by the active operation.
+- Preview dirty ranges with `preview-chunks`; full review with `proxy` (or `overlay` for HTML burn-in); deliver with `final`.
+- All graphics capture, Chromium, FFmpeg, and GPU encoding run in the host render worker — never inside `run_script`.
+- **Token rule:** do not search the codebase for HyperFrames internals; load only this guide and files named by the active operation.
