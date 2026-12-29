@@ -7,6 +7,10 @@ param(
     [switch]$Yes
 )
 $ErrorActionPreference = 'Stop'
+# Setup may inherit PSModulePath from PowerShell 7. Resolve Get-FileHash
+# from this interpreter's modules, including in a hidden 5.1 subprocess.
+$env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
+
 # This version uses its pinned browser, never another install's inherited executable.
 [Environment]::SetEnvironmentVariable('OPEN_EDIT_CHROMIUM',$null,'Process')
 Set-StrictMode -Version 2.0
