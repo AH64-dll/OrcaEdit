@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod bridge;
+mod capture;
 mod live;
 mod shader;
 mod ui;
@@ -46,6 +47,34 @@ enum Library {
     History,
 }
 #[derive(Default)]
+struct Guide {
+    choices: Value,
+    selected: Vec<String>,
+    defaults: Vec<String>,
+    private: bool,
+    search: TextEdit,
+    global: TextEdit,
+    preview: String,
+    custom: TextEdit,
+    filename: String,
+}
+fn remap_cursor(old: &Value, new: &Value, time: f64) -> f64 {
+    let clips = |p: &Value| list(&p["tracks"]).iter().flat_map(|t|list(&t["clips"])).cloned().collect::<Vec<_>>();
+    let target = clips(new);
+    if let Some(previous) = clips(old).iter().find(|c| number(&c["start"]) <= time && time < number(&c["start"])+number(&c["length"])) {
+        let source = time - number(&previous["start"]) + number(&previous["source"]);
+        if let Some(current) = target.iter().filter(|c| c["hash"] == previous["hash"] && !string(&c["hash"]).is_empty()
+              && number(&c["source"]) <= source && source < number(&c["source"])+number(&c["length"]))
+              .min_by_key(|c| (c["id"] != previous["id"], ((number(&c["start"])-time).abs()*1000.) as u64)) {
+            return source - number(&current["source"]) + number(&current["start"]);
+        }
+        if let Some(next) = target.iter().filter(|c| number(&c["start"]) >= time)
+            .min_by(|a,b| number(&a["start"]).total_cmp(&number(&b["start"]))) {return number(&next["start"]);}
+    }
+    time.min(number(&new["duration"]))
+}
+
+#[derive(Default)]
 struct Editor {
     bridge: Option<Bridge>,
     waker: Option<Waker>,
@@ -55,7 +84,14 @@ struct Editor {
     panel: Panel,
     proposal: Value,
     memory: TextEdit,
-    skill: String,
+    guide: Guide,
+    chat: TextEdit,
+    agent_mode: String,
+    share_media: bool,
+    inverse: Value,
+    refresh_monitor: bool,
+    prepared: Option<(live::Live, f64, f64)>,
+    remap: Option<(f64, f64)> ,
     guide_rev: Value,
     player: Option<Player>,
     monitor: Option<live::Live>,
@@ -127,12 +163,16 @@ impl Editor {
     }
     fn send(&mut self, mut request: Value) {
         let action = string(&request["action"]).to_string();
-        if !self.rendering.is_empty() && action != "poll" && action != "cancel" {
+        if !self.rendering.is_empty() && (self.rendering != "export" || matches!(action.as_str(), "new"|"open"|"export"))
+            && !matches!(action.as_str(), "poll"|"cancel"|"disconnect"|"stop") {
             self.fail("Finish or cancel the current render first.");
             return;
         }
-        if self.pending.iter().any(|p| p != "poll") {
+        if self.pending.iter().any(|p| p != "poll") && !matches!(action.as_str(),"disconnect"|"stop") {
             return;
+        }
+        if action == "preview" {
+            request["interactive"] = json!(true);
         }
         if request["revision"].is_null() {
             request["revision"] = self.project["revision"].clone();
@@ -164,6 +204,12 @@ impl Editor {
     }
     fn seek(&mut self, t: f64, fast: bool) {
         self.cursor = t.clamp(0., self.duration());
+        self.remap = None;
+        if let Some((next, old, new)) = &mut self.prepared {
+            *old = self.cursor;
+            *new = self.cursor;
+            next.seek(self.cursor, fast);
+        }
         if let Some(live) = &mut self.monitor {
             live.seek(self.cursor, fast);
             self.playing = false;
@@ -210,11 +256,18 @@ impl Editor {
     fn update(&mut self, mut data: Value, tx: &mut Tx) {
         let action = self.pending.pop_front().unwrap_or_default();
         if let Some(e) = data["error"].as_str() {
+            if action == "preview" && e.contains("stale graph revision") {
+                self.next_poll = None;
+                return;
+            }
             self.fail(e);
-            self.rendering.clear();
+            if action == "poll" || action == "cancel" { self.rendering.clear(); }
             self.autoplay = false;
             return;
         }
+        if data["choices"].is_array() { self.guide.choices = data["choices"].take(); }
+        if action == "message" { self.chat.clear(); }
+        if data["inverse"].is_object() { self.inverse = data["inverse"].take(); }
         if action == "note" {
             self.note.clear();
         }
@@ -249,7 +302,7 @@ impl Editor {
             tx.copy_then(cfg, |s: &mut Editor, result, _| match result {
                 Ok(()) => {
                     s.status =
-                        "Review-first configuration copied. Add it to your agent’s MCP settings."
+                        "Agent configuration or watched folder path copied."
                             .into()
                 }
                 Err(e) => s.fail(format!("Could not copy configuration. {e:?}")),
@@ -259,13 +312,28 @@ impl Editor {
             let new = data["project"]["path"] != self.project["path"];
             let changed = new || data["project"]["revision"] != self.project["revision"];
             if changed {
+                self.inverse = Value::Null;
+                self.prepared = None;
+                self.proposal = Value::Null;
+                self.refresh_monitor = !new && number(&data["project"]["duration"]) > 0. && string(&data["project"]["problem"]).is_empty();
+                let mapped = remap_cursor(&self.project, &data["project"], self.cursor);
+                self.remap = self.refresh_monitor.then_some((self.cursor, mapped));
+                if !self.playing { self.cursor = mapped; self.remap = None; }
+            }
+            if new || data["offline"]==true || number(&data["project"]["duration"]) <= 0. {
                 self.monitor = None;
                 self.player = None;
                 self.playing = false;
                 self.autoplay = false;
                 self.proposal = Value::Null;
             }
+            if action == "relink" && number(&data["project"]["duration"]) > 0. {
+                self.refresh_monitor = true;
+            }
             if new {
+                self.chat.clear();
+                self.agent_mode = "review".into();
+                self.share_media = false;
                 self.panel = Panel::Clip;
                 self.selected.clear();
                 self.cursor = 0.;
@@ -296,11 +364,27 @@ impl Editor {
             if self.clip().is_none() {
                 self.selected.clear();
             }
-            if new || matches!(action.as_str(), "guidance" | "refresh") {
+            if new || matches!(action.as_str(), "guidance" | "defaults" | "refresh") {
                 let g = &self.project["guidance"];
                 self.guide_rev = g["revision"].clone();
                 self.memory = TextEdit::new(string(&g["guidance"]["memory"]));
-                self.skill = string(&g["guidance"]["skill"]).into();
+                let local = &g["guidance"];
+                let defaults = &self.project["defaults"]["guidance"];
+                self.guide.global = TextEdit::new(string(&defaults["memory"]));
+                self.guide.defaults = list(&defaults["skills"]).iter().map(|v|string(v).to_string()).collect();
+                self.guide.private = local["exclude_global"] == true;
+                self.guide.selected = list(&local["skills"]).iter().map(|v|string(v).to_string()).collect();
+                let old = string(&local["skill"]);
+                if !matches!(old,""|"none"|"custom") { self.guide.selected.push(old.into()); }
+                self.guide.custom = TextEdit::new(string(&local["markdown"]));
+                self.guide.filename = string(&local["filename"]).into();
+                self.guide.preview.clear();
+                self.guide.search.clear();
+                for key in &self.guide.defaults {
+                    if !self.guide.private && !list(&local["disabled_skills"]).contains(&json!(key)) && !self.guide.selected.contains(key) {
+                        self.guide.selected.push(key.clone());
+                    }
+                }
             }
             if !list(&self.project["proposals"])
                 .iter()
@@ -321,16 +405,23 @@ impl Editor {
             self.status = "Inspect the proposed changes before deciding.".into();
         }
         if data["live"].is_object() {
-            if self.cursor >= self.duration() {
-                self.cursor = 0.;
+            if data["preview_revision"] != self.project["revision"] { return; }
+            let plan = data["live"].take();
+            if let Some(current) = &mut self.monitor && current.reschedule(&plan).unwrap_or(false) {
+                self.remap = None;
+                self.autoplay = false;
+                self.status = "Live · updated".into();
+                return;
             }
-            self.player = None;
-            self.monitor = Some(live::Live::new(
-                data["live"].take(),
-                self.cursor,
-                self.autoplay,
-            ));
-            self.playing = self.autoplay;
+            let (old, new) = self.remap.take().unwrap_or((self.cursor, self.cursor));
+            let start = (new + self.cursor - old).clamp(0., self.duration());
+            if self.monitor.is_some() || self.player.is_some() {
+                self.prepared = Some((live::Live::new(plan, start, false), self.cursor, start));
+                self.status = "Updating preview…".into();
+            } else {
+                self.monitor = Some(live::Live::new(plan, start, self.autoplay));
+                self.playing = self.autoplay;
+            }
             self.autoplay = false;
         }
         if let Some(path) = data["preview"].as_str() {
@@ -346,7 +437,7 @@ impl Editor {
                 player.seek(self.cursor);
             }
             player.set_volume(self.volume);
-            if self.autoplay {
+            if self.autoplay || self.playing {
                 player.play();
                 self.playing = true;
             }
@@ -418,14 +509,40 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    if let Some((next, old, new)) = &mut s.prepared {
+        tx.wake_after(Duration::from_millis(5));
+        if s.playing { next.follow(*new + s.cursor - *old); }
+        match next.tick(0.) {
+            Ok(Some(at)) => {
+                let (mut ready, _, _) = s.prepared.take().unwrap();
+                if s.playing { ready.toggle(); }
+                if let Some(player) = s.player.take() { player.pause(); }
+                s.monitor = Some(ready);
+                s.cursor = at;
+                s.status = "Live · updated".into();
+                changed = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                s.prepared = None;
+                s.fail(format!("Monitor update failed. {e}"));
+                changed = true;
+            }
+        }
+    }
     if !s.project.is_null() {
-        let interval = Duration::from_millis(if s.rendering.is_empty() { 2000 } else { 180 });
+        if s.refresh_monitor && s.pending.is_empty() && s.rendering != "preview" {
+            s.refresh_monitor = false;
+            s.act("preview");
+        }
+        let interval = Duration::from_millis(if !s.rendering.is_empty() { 120 }
+            else if !s.project["agent"]["mode"].is_null() || s.playing { 35 } else { 180 });
         if s.pending.is_empty() && s.next_poll.is_none_or(|t| Instant::now() >= t) {
             let pending: Vec<_> = list(&s.project["proposals"])
                 .iter()
                 .map(|p| &p["proposal_id"])
                 .collect();
-            s.send(json!({"action":"poll","pending":pending}));
+            s.send(json!({"action":"poll","pending":pending,"serial":s.project["agent"]["serial"]}));
             s.next_poll = Some(Instant::now() + interval);
         }
         tx.wake_after(interval);
@@ -435,8 +552,12 @@ fn poll(s: &mut Editor, _: f64, tx: &mut Tx) -> bool {
 
 fn dialog(s: &mut Editor, tx: &mut Tx, action: &'static str) {
     let mut options = FileDialogOptions::default();
-    if action == "import" {
-        options.title = "Import media".into();
+    if matches!(action, "import" | "link" | "replace") {
+        options.title = match action {
+            "link" => "Link originals without copying",
+            "replace" => "Replace selected clip with this file",
+            _ => "Copy media into project",
+        }.into();
         options.filters.push((
             "Media".into(),
             "mp4 mkv mov webm m4v mp3 wav aac flac m4a jpg jpeg png webp"
@@ -444,8 +565,10 @@ fn dialog(s: &mut Editor, tx: &mut Tx, action: &'static str) {
                 .map(String::from)
                 .collect(),
         ));
-        tx.open_files(options, |s: &mut Editor, answer, _| match answer {
-            Ok(Some(files)) => s.send(json!({"action":"import","paths":files})),
+        tx.open_files(options, move |s: &mut Editor, answer, _| match answer {
+            Ok(Some(files)) if action=="replace" && files.len()==1 => s.send(json!({"action":action,"path":files[0],"id":s.selected})),
+            Ok(Some(_)) if action=="replace" => s.fail("Choose one replacement file"),
+            Ok(Some(files)) => s.send(json!({"action":action,"paths":files})),
             Err(e) => s.fail(e.to_string()),
             _ => (),
         });
@@ -504,6 +627,10 @@ fn keyboard(s: &mut Editor, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--monitor-pipe") {
+        capture::serve();
+        return;
+    }
     // The icon build.rs embeds, for the title bar, taskbar and Alt+Tab.
     #[cfg(windows)]
     rune::set_app_icon_resource(1);

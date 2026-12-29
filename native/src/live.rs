@@ -450,6 +450,32 @@ impl Live {
         self.gpu.is_active() || self.plan["ffmpeg_live"].is_object()
     }
 
+    // Schedules can change without replacing a byte of the source stream.
+    // Keep the decoder, paused frame, audio device and clock in that case.
+    pub fn reschedule(&mut self, plan: &Value) -> Result<bool, String> {
+        if self.plan == *plan { return Ok(true); }
+        if !self.plan["ffmpeg_live"].is_object() ||
+            ["ffmpeg_live", "ffmpeg_audio", "audio", "num", "den", "frames", "width", "height"]
+            .iter().any(|k| self.plan[*k] != plan[*k]) ||
+            (plan["audio"] == true && plan["ffmpeg_audio"].is_null() && plan["scene"] != self.plan["scene"]) {
+            return Ok(false);
+        }
+        let at = self.state.as_ref().map_or(self.start, |p| p.next.saturating_sub(1).max(p.start));
+        let mut gpu = GpuPipeline::from_plan(plan, plan["ffmpeg_live"]["captions_baked"] == true);
+        gpu.sync_frame(plan, at)?;
+        self.layers.clear();
+        sync_active_layers(plan, &mut self.layers, at);
+        self.gpu = gpu;
+        self.plan = plan.clone();
+        Ok(true)
+    }
+
+    pub fn follow(&mut self, time: f64) {
+        if let Some(state) = &mut self.state {
+            state.paused_target = ((time * self.fps).round() as u64).clamp(state.start, self.frames.saturating_sub(1));
+        }
+    }
+
     pub fn seek(&mut self, time: f64, fast: bool) {
         self.ended = false;
         self.playing = false;
@@ -686,6 +712,36 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires playback fixture"]
+    fn update_during_play_and_pause() {
+        let mut plan: Value = serde_json::from_slice(&std::fs::read(std::env::var("ORCA_LIVE_FIXTURE").unwrap()).unwrap()).unwrap();
+        let mut current = Live::new(plan.clone(), 1.2, true);
+        let start = Instant::now();
+        while current.tick(0.).unwrap().is_none() {
+            assert!(start.elapsed().as_secs() < 8);
+            thread::sleep(Duration::from_millis(4));
+        }
+        let pid = current.state.as_ref().unwrap().video.child.id();
+        let captions = plan["captions"].take();
+        for i in 0..20 {
+            plan["gpu_grades"][0]["brightness"] = Value::from(0.5 + i as f64 / 100.);
+            assert!(current.reschedule(&plan).unwrap());
+            assert!(current.playing && current.layers.is_empty());
+            assert_eq!(current.state.as_ref().unwrap().video.child.id(), pid);
+            current.tick(0.).unwrap();
+            thread::sleep(Duration::from_millis(9));
+        }
+        current.toggle();
+        let generation = current.generation;
+        plan["captions"] = captions;
+        assert!(current.reschedule(&plan).unwrap());
+        assert!(!current.layers.is_empty() && !current.playing);
+        assert_eq!(current.generation, generation);
+        plan["frames"] = Value::from(120);
+        assert!(!current.reschedule(&plan).unwrap());
+    }
 
     #[test]
     fn frame_pool_recycles_without_reallocating() {

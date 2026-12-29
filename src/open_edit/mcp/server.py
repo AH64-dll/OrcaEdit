@@ -70,7 +70,7 @@ def _require_mcp():
     )
 
 
-def build_server(project_path: Path, *, review_first: bool = False):
+def build_server(project_path: Path, *, review_first: bool = False, session_token: str | None = None):
     """Construct an MCP ``server`` bound to ``project_path``."""
     (
         server_class,
@@ -87,13 +87,19 @@ def build_server(project_path: Path, *, review_first: bool = False):
 
     from open_edit.mcp import review_profile
 
+    from open_edit.mcp.scoped import Profile
+    profile = Profile(project_path, session_token) if session_token else None
     server = server_class(
         "open-edit",
-        instructions=review_profile.INSTRUCTIONS if review_first else mcp_instructions(),
+        instructions=profile.instructions if profile else review_profile.INSTRUCTIONS if review_first else mcp_instructions(),
     )
+
+    server.orca_profile = profile
 
     def guide(stem: str) -> str:
         body = load_skill(stem)
+        if profile:
+            return profile.instructions + "\n\n" + body
         if review_first:
             # Guides are shared with full-access connections. Mark examples
             # as reference rather than implying unavailable tool permissions.
@@ -105,7 +111,7 @@ def build_server(project_path: Path, *, review_first: bool = False):
     @server.list_tools()
     async def list_tools() -> list[Any]:
         tools: list[Any] = []
-        for schema in (review_profile.schemas() if review_first else mcp_tool_schemas()):
+        for schema in (profile.schemas() if profile else review_profile.schemas() if review_first else mcp_tool_schemas()):
             tools.append(
                 tool(
                     name=schema["name"],
@@ -117,7 +123,7 @@ def build_server(project_path: Path, *, review_first: bool = False):
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict | None) -> Any:
-        dispatch = review_profile.dispatch if review_first else dispatch_mcp_tool
+        dispatch = profile.dispatch if profile else review_profile.dispatch if review_first else dispatch_mcp_tool
         result = await dispatch(name, arguments, project_path)
         if not isinstance(result, dict):
             result = {
@@ -131,7 +137,15 @@ def build_server(project_path: Path, *, review_first: bool = False):
             or result.get("status") in {"error", "retry"}
             or bool(result.get("error"))
         )
+        blob = result.pop("_monitor_blob", None) if profile else None
         content = [text_content(type="text", text=result_to_json(result))]
+        if blob and not failed:
+            from mcp.types import ImageContent, EmbeddedResource, BlobResourceContents
+            if result["mime"] == "image/png":
+                content.append(ImageContent(type="image",data=blob,mimeType="image/png"))
+            else:
+                content.append(EmbeddedResource(type="resource", resource=BlobResourceContents(
+                    uri=f'orca-preview://clip/{result["sha256"]}.mp4', mimeType="video/mp4",blob=blob)))
         # Only explicit visual queries attach images; arbitrary script output
         # cannot cause the server to read a file selected by the caller.
         if (
@@ -272,10 +286,10 @@ def build_server(project_path: Path, *, review_first: bool = False):
     return server
 
 
-async def run_stdio(project_path: Path, *, review_first: bool = False) -> None:
+async def run_stdio(project_path: Path, *, review_first: bool = False, session_token: str | None = None) -> None:
     """Serve MCP over stdin/stdout for the pinned project."""
     _server_cls, stdio_server, *_rest = _require_mcp()
-    server = build_server(project_path, review_first=review_first)
+    server = build_server(project_path, review_first=review_first, session_token=session_token)
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(
@@ -285,6 +299,8 @@ async def run_stdio(project_path: Path, *, review_first: bool = False) -> None:
             )
     finally:
         from open_edit.kernel.render_jobs import DEFAULT_RENDER_JOB_SERVICE
+        if server.orca_profile:
+            server.orca_profile.close()
         await DEFAULT_RENDER_JOB_SERVICE.shutdown()
 
 
@@ -303,6 +319,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "Defaults to OPEN_EDIT_PROJECT.",
     )
     parser.add_argument('--review-first', action='store_true', help='Allow only inspection and proposals for human review')
+    parser.add_argument("--session", help="Editor-issued project session")
     return parser.parse_args(argv)
 
 
@@ -318,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        asyncio.run(run_stdio(project_path, review_first=args.review_first))
+        asyncio.run(run_stdio(project_path, review_first=args.review_first, session_token=args.session))
     except KeyboardInterrupt:
         return 130
     return 0

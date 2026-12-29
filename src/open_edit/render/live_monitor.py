@@ -500,9 +500,9 @@ def _build_ffmpeg_live_plan(
     }, ffmpeg_audio
 
 
-def prepare_monitor(root, timeline, assets, folder, settings):
+def prepare_monitor(root, timeline, assets, folder, settings, *, force_live=False, edge=None):
     video = [t for t in timeline.tracks if t.kind == "video" and t.clips and not t.hidden]
-    if not video or not timeline.duration_sec or timeline.object_tracks:
+    if not video or not timeline.duration_sec:
         return None
     clips = [c for t in timeline.tracks for c in t.clips]
     if any(c.document_id and not c.asset_hash for c in clips):
@@ -511,8 +511,9 @@ def prepare_monitor(root, timeline, assets, folder, settings):
         return None
     # Prefer native source playback for a pristine, complete MP4.
     if (
-        len(video) == 1
+        not force_live and len(video) == 1
         and len(clips) == 1
+        and not timeline.object_tracks
         and not timeline.captions
         and not timeline.visual_transitions
         and not timeline.overlays
@@ -536,6 +537,8 @@ def prepare_monitor(root, timeline, assets, folder, settings):
         max_edge = max(320, min(3840, int(os.environ.get("ORCA_LIVE_MAX_EDGE", str(default_edge)))))
     except ValueError:
         max_edge = default_edge
+    if edge is not None:
+        max_edge = min(max_edge, edge)
     ratio = min(1.0, max_edge / max(w, h))
     w, h = (max(16, 2 * round(x * ratio / 2)) for x in (w, h))
 

@@ -9,12 +9,14 @@ from pathlib import Path
 from .context import resolve_project_path
 
 
-def host_config(project: str | Path, format_: str = 'mcp', *, review_first: bool = False, bundled_skills: bool = False) -> str:
+def host_config(project: str | Path, format_: str = 'mcp', *, review_first: bool = False, bundled_skills: bool = False, session_token: str | None = None) -> str:
     root = resolve_project_path(Path(project).expanduser().resolve())
     # Resolve directories, but retain the venv interpreter symlink itself.
     command = os.path.abspath(sys.executable)
     args = ['-I', '-X', 'utf8', '-m', 'open_edit.mcp.server', '--project', str(root)]
-    if review_first:
+    if session_token:
+        args.append("--session=" + session_token)
+    elif review_first:
         args.append('--review-first')
     environment = {}
     if bundled_skills:

@@ -251,6 +251,24 @@ fn header(s: &Editor) -> El {
             |s, _| s.panel = Panel::Export,
         ))
 }
+fn linked_controls(a: &Value) -> El {
+    let id = a["id"].clone();
+    let other = id.clone();
+    let online = a["online"] == true;
+    col().gap(4.).child(hint(format!("{} · proxy {}", if online {"Linked"} else {"Offline or changed"}, string(&a["proxy"]))))
+        .child(row().gap(4.)
+            .child(btn(&format!("relink-{}",string(&a["id"])),"Relink",None,false,true,move |_, tx|{
+                let id = id.clone();
+                let mut options = FileDialogOptions::default();
+                options.title = "Locate original media".into();
+                tx.open_files(options, move |s:&mut Editor, answer,_|match answer{
+                    Ok(Some(paths)) if paths.len()==1=>s.send(json!({"action":"relink","id":id,"path":paths[0]})),
+                    Ok(Some(_))=>s.fail("Choose one original file"),
+                    Err(e)=>s.fail(e.to_string()),_=>()
+                });
+            }))
+            .child(btn(&format!("collect-{}",string(&a["id"])),"Collect",None,false,online,move |s,_|s.send(json!({"action":"collect","id":other})))))
+}
 fn media(s: &Editor, w: f32) -> El {
     let assets = list(&s.project["assets"]);
     let mut items = col()
@@ -259,6 +277,7 @@ fn media(s: &Editor, w: f32) -> El {
         .gap(7.)
         .scroll(ScrollSpec::default());
     for a in assets {
+        if a["linked"] == true { items = items.child(linked_controls(a)); }
         let id = a["id"].clone();
         let info = if a["kind"] == "image" {
             "Image   ·   5s still".into()
@@ -316,7 +335,8 @@ fn media(s: &Editor, w: f32) -> El {
                 .child(space())
                 .child(label(assets.len().to_string(), 12., 500., FAINT)),
         )
-        .child(picker("import", "Import files", &PLUS, false).h(37.))
+        .child(row().gap(5.).child(picker("link", "Link", &PLUS, true))
+               .child(picker("import", "Copy", &PLUS, false)))
         .child(items)
         .child(hint("Click a file to append it to the timeline."))
 }
@@ -471,6 +491,7 @@ fn inspector(s: &Editor) -> El {
             editable,
         ))
         .child(action("ripple", "Ripple delete", editable))
+        .child(btn("replace","Replace source…",None,false,editable,|s,tx|dialog(s,tx,"replace")))
 }
 fn about() -> El {
     let mut info = col().gap(5.).child(eyebrow("ABOUT ORCA EDITOR")).child(hint(env!("ORCA_BUILD")));
@@ -528,6 +549,28 @@ fn agent(s: &Editor) -> El {
                     ),
             );
     }
+    let agent = &s.project["agent"];
+    let connected = !agent["mode"].is_null();
+    body = body.child(title(string(&s.project["name"])))
+        .child(hint(if connected { format!("{} · {} · {}", string(&agent["host"]), string(&agent["mode"]),
+            if agent["seen"].is_null() {"waiting for host"} else {"context delivered"}) } else {"Disconnected".into()}));
+    if connected {
+        body = body.child(row().gap(4.).child(action("stop","Stop",true)).child(action("disconnect","Disconnect",true)))
+            .child(hint(format!("Context {} · {}",
+                string(&s.project["context_version"]), if agent["acknowledged"] == s.project["context_version"] {"read"} else {"awaiting read"})));
+        if agent["task"].is_object() { body = body.child(hint(format!("Current request  {}",string(&agent["task"]["text"])))); }
+    }
+    for m in list(&agent["messages"]).iter().rev().take(6).rev() {
+        body = body.child(hint(format!("{}   {}", if m["role"]=="user" {"You"} else {"Agent"}, string(&m["text"]))));
+    }
+    if connected && agent["mode"]!="read" {
+        body = body.child(eyebrow("ASK THE AGENT"))
+            .child(text_input(&s.chat,type_::BODY.lh(18.)).key("agent-chat").label("Request").return_inserts_newline(true)
+                .h(77.).padding(8.).radius(5.).fill(c(BG)).color(c(INK)).on_edit(|s:&mut Editor|&mut s.chat))
+            .child(btn("message","Queue with selection",None,true,!s.chat.text.trim().is_empty(),|s,_|
+                s.send(json!({"action":"message","text":s.chat.text,"time":s.cursor,"id":s.selected}))))
+            .child(hint("External agents read this request on their next agent_context call."));
+    }
     body = body.child(eyebrow("REVIEW INBOX"));
     let inbox = list(&s.project["proposals"]);
     if inbox.is_empty() {
@@ -552,38 +595,88 @@ fn agent(s: &Editor) -> El {
         );
     }
     body=body.child(action("focus","Share playhead & selection",true)).child(divider())
-        .child(eyebrow("CONNECT AN AGENT")).child(hint("Copy a project-bound MCP configuration. The agent can inspect and propose. You approve changes here."));
+        .child(eyebrow("CONNECT AN AGENT")).child(hint("Choose permissions. Copying a new configuration revokes the previous one."));
+    for (key,name) in [("review","Review proposals"), ("live","Live edit"), ("read","Read only")] {
+        body = body.child(btn(key,name,None,s.agent_mode==key,true,move |s,_|s.agent_mode=key.into()));
+    }
+    body = body.child(btn("media-permission", if s.share_media {"✓ Share media with host"}else{"Share media with host"},None,s.share_media,true,|s,_|s.share_media=!s.share_media))
+        .child(hint("A connected host may forward media to a remote model. Leave off to share only project data."));
     for (key, name) in [
+        ("files", "Watch folder · copy path"),
         ("codex", "Copy Codex TOML"),
         ("mcp", "Copy MCP JSON"),
         ("opencode", "Copy OpenCode JSON"),
     ] {
         body = body.child(btn(key, name, None, false, true, move |s, _| {
-            s.send(json!({"action":"config","format":key}))
+            s.send(json!({"action":"connect","format":key,"mode":s.agent_mode,"media":s.share_media}))
         }));
+    }
+    body = body.child(eyebrow("RECENT AGENT EDITS"));
+    if s.inverse.is_object() {
+        let id = s.inverse["request_id"].clone();
+        body = body.child(hint(if s.inverse["can_revert"] == true {
+            format!("Undo {} · {} later actions checked", string(&id), list(&s.inverse["dependencies"]).len())
+        } else { format!("Conflicts  {}", s.inverse["conflicts"]) }))
+        .child(btn("revert","Apply undo",None,true,s.inverse["can_revert"]==true,move |s,_|s.send(json!({"action":"revert","id":id}))))
+        .child(btn("clear-inverse","Keep edit",None,false,true,|s,_|s.inverse=Value::Null));
+    }
+    for a in list(&s.project["history"]).iter().filter(|a|a["author"]=="ai" && a["state"]=="applied" && a["reverted_by"].is_null()).take(12) {
+        let id = a["request_id"].clone();
+        body = body.child(hint(string(&a["label"]))).child(btn(&format!("undo-{}",string(&a["action_id"])),"Review undo",None,false,true,
+            move |s,_|s.send(json!({"action":"check_revert","id":id}))));
     }
     body.child(about())
 }
+
+fn flip_key(keys: &mut Vec<String>, id: &str) {
+    if keys.iter().any(|k|k==id) {keys.retain(|k| k!=id)} else {keys.push(id.into())}
+}
 fn guidance(s: &Editor) -> El {
-    let mut body = col().gap(9.).child(eyebrow("PROJECT REFERENCE"));
-    for (key, name) in [
-        ("none", "No skill"),
-        ("edit-planning", "Plan an edit"),
-        ("review-notes", "Review notes"),
-        ("qc-standards", "Quality check"),
-    ] {
-        body = body.child(
-            btn(key, name, None, s.skill == key, true, move |s, _| {
-                s.skill = key.into()
-            })
-            .h(28.),
-        );
+    let g = &s.guide;
+    let mut body = col().gap(8.).child(eyebrow("SKILLS & MEMORY"))
+        .child(hint("Project rules override global defaults. Select each skill here or make it a default for new projects."))
+        .child(text_input(&g.search,type_::BODY).key("skill-filter").label("Search skills").h(33.).padding(7.).fill(c(BG)).color(c(INK))
+               .on_edit(|s:&mut Editor|&mut s.guide.search))
+        .child(btn("exclude-global","Exclude global defaults",None,g.private,true,|s,_|{
+            s.guide.private=!s.guide.private;
+            if s.guide.private { s.guide.selected.retain(|k| !s.guide.defaults.contains(k)); }
+        }));
+    for choice in list(&g.choices) {
+        let key = string(&choice["id"]).to_string();
+        if !format!("{} {}",key,string(&choice["label"])).to_lowercase().contains(&g.search.text.to_lowercase()) { continue; }
+        let local = key.clone();
+        let global = key.clone();
+        let preview = key.clone();
+        body = body.child(title(&key)).child(hint(format!("{} · bundled · ~{} tokens",string(&choice["label"]),choice["estimate"])))
+            .child(row().gap(3.)
+                .child(btn(&format!("here-{key}"),if g.selected.contains(&key) {"✓ Here"} else {"Here"},None,g.selected.contains(&key),true,
+                    move |s,_|flip_key(&mut s.guide.selected,&local)))
+                .child(btn(&format!("all-{key}"),if g.defaults.contains(&key) {"✓ All"}else{"All"},None,g.defaults.contains(&key),true,
+                    move |s,_|flip_key(&mut s.guide.defaults,&global)))
+                .child(btn(&format!("see-{key}"),"Read",None,false,true,move|s,_|flip_preview(s,&preview))));
+        if key == g.preview {body=body.child(hint(string(&choice["text"])));}
     }
-    body.child(eyebrow("SAVED NOTES"))
+    body.child(eyebrow("THIS PROJECT"))
         .child(text_input(&s.memory,type_::BODY.lh(19.)).key("memory").label("Project guidance").return_inserts_newline(true)
-            .h(100.).padding(9.).radius(6.).fill(c(BG)).color(c(INK)).on_edit(|s:&mut Editor|&mut s.memory))
-        .child(hint("Shared with the project agent. Leave blank to clear notes. Keep credentials out."))
-        .child(btn("save-guide","Save guidance",None,true,true,|s,_|s.send(json!({"action":"guidance","memory":s.memory.text,"skill":s.skill,"guidance_revision":s.guide_rev}))))
+            .h(90.).padding(9.).radius(6.).fill(c(BG)).color(c(INK)).on_edit(|s:&mut Editor|&mut s.memory))
+        .child(hint("Optional local Markdown · review before saving. Clear the field to remove it."))
+        .child(text_input(&g.custom,type_::BODY.lh(18.)).key("custom-skill").label("Paste Markdown").return_inserts_newline(true)
+            .h(68.).padding(8.).fill(c(BG)).color(c(INK)).on_edit(|s:&mut Editor|&mut s.guide.custom))
+        .child(btn("save-guide","Save project",None,true,true,|s,_|{
+            let disabled:Vec<_>=s.guide.defaults.iter().filter(|v|!s.guide.selected.contains(v)).collect();
+            s.send(json!({"action":"guidance","memory":s.memory.text,"skills":s.guide.selected,
+                "disabled_skills":disabled,"private":s.guide.private,"clear_custom":true,"markdown":s.guide.custom.text,
+                "filename":if s.guide.filename.is_empty() {"local.md"} else {&s.guide.filename},"guidance_revision":s.guide_rev}))
+        }))
+        .child(eyebrow("GLOBAL DEFAULTS"))
+        .child(text_input(&g.global,type_::BODY.lh(19.)).key("global-memory").label("Permanent instructions").return_inserts_newline(true)
+            .h(90.).padding(9.).radius(6.).fill(c(BG)).color(c(INK)).on_edit(|s:&mut Editor|&mut s.guide.global))
+        .child(hint("Kept on this device. Save a blank field to clear it. Keep credentials out."))
+        .child(btn("save-global","Save global defaults",None,true,true,|s,_|s.send(json!({"action":"defaults","memory":s.guide.global.text,
+            "skills":s.guide.defaults,"defaults_revision":s.project["defaults"]["revision"]}))))
+}
+fn flip_preview(s: &mut Editor, key: &str) {
+    if s.guide.preview == key { s.guide.preview.clear(); } else { s.guide.preview = key.into(); }
 }
 fn export(s: &Editor) -> El {
     col().gap(14.).child(title("Export video")).child(property("Container","MP4"))

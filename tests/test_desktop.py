@@ -270,3 +270,188 @@ async def test_agent_timeline_view(tmp_path):
     view = get_timeline_view({"path": "silent.wav"}, root)
     assert view["status"] == "ok" and view["has_audio"], view
     assert view["n_frames"] == 0 and view["end_sec"] == 1
+
+
+@pytest.mark.asyncio
+async def test_live_agent_and_revocation(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCA_PREFERENCES_DIR", str(tmp_path/"defaults"))
+    s, root, clip = await project(tmp_path)
+    request = s.request
+    cfg = await request(dict(action="connect", format="mcp", mode="live", media=True))
+    settings = json.loads(cfg["config"])["mcpServers"]["openedit"]
+    settings["env"]["ORCA_PREFERENCES_DIR"] = str(tmp_path/"defaults")
+    await request(dict(action="message", revision=1, id=clip["id"], text="Make it darker", time=0.5))
+    async with (stdio_client(StdioServerParameters(**settings)) as streams, ClientSession(*streams) as mcp):
+        await mcp.initialize()
+        async def call(name, error=False, **args):
+            r = await mcp.call_tool(name, args)
+            assert bool(r.isError) == error, r.content[0].text[:512]
+            return json.loads(r.content[0].text)
+        brief = await call("query_project", query="agent_context")
+        assert brief["task"]["text"] == "Make it darker" and brief["playhead_frame"] == 12
+        assert brief["selected_ids"] == [clip["id"]]
+        assert not {"trigger_render","run_script"} & {t.name for t in (await mcp.list_tools()).tools}
+        params = dict(label="Dim",request_id="grade",expected_revision=1,
+                      ops=[dict(kind="add_effect",target_kind="clip",target_id=clip["id"],effect_type="brightness",params={"value":0.65})])
+        async def edit(p, error=False):
+            return await call("edit_project", operation="apply_studio_changes", params=p, error=error)
+        await edit({**params,"ops":[dict(kind="free_form_code", code="no")]}, True)
+        assert open_store(root).graph_revision() == 1
+        assert (await edit(params))["graph_revision"] == 2
+        assert (await edit(params))["duplicate"]
+        assert (await edit({**params,"request_id":"late"},True))["graph_revision"] == 2
+        changes = [dict(kind="caption",object_id="hello",data=dict(text="Orca",start_sec=0.25,end_sec=1))]
+        assert (await edit(dict(label="Title",expected_revision=2,request_id="title",changes=changes)))["graph_revision"] == 3
+        feed = await call("query_project",query="changes_since",params={"revision":1})
+        assert feed["cursor"] == 3 and feed["events"][-1]["ranges_sec"] == [[0.25,1]]
+        assert feed["events"][-1]["audio"] is False
+        await call("reply",text="Check this title",done=True)
+        state = (await request(dict(action="poll",revision=1,pending=[],serial=1)))["project"]
+        assert state["revision"] == 3 and state["agent"]["messages"][-1]["role"] == "agent"
+        assert (await request(dict(action="check_revert",revision=3,id="title")))["inverse"]["can_revert"]
+        after = (await request(dict(action="revert",revision=3,id="title")))["project"]
+        assert after["revision"] == 4 and after["tracks"][0]["clips"][0]["effects"] == 1
+        await request(dict(action="new",path=tmp_path/"other"))
+        await call("query_project",query="agent_context",error=True)
+        await edit({**params,"request_id":"wrong","expected_revision":4}, True)
+        assert open_store(root).graph_revision() == 4 and open_store(s.root).graph_revision() == 0
+    await s.service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_skills_default_override_and_read_only(tmp_path, monkeypatch):
+    from open_edit.kernel.project_guidance import compiled
+    from open_edit.mcp.scoped import Profile
+    monkeypatch.setenv("ORCA_PREFERENCES_DIR", str(tmp_path/"settings"))
+    s = Session()
+    await s.request(dict(action="new",path=tmp_path/"one"))
+    skills = ["edit-planning","review-notes","qc-standards"]
+    await s.request(dict(action="defaults", defaults_revision=0, skills=skills, memory="Always use Arabic captions"))
+    first = compiled(s.root)["reference"]
+    assert len(first["skills"]) == 3 and first["skills"][0]["text"]
+    await s.request(dict(action="guidance", guidance_revision=0, skills=[], disabled_skills=skills, memory="English only"))
+    one = compiled(s.root)["reference"]
+    assert "skills" not in one and one["project_notes"] == "English only"
+    await s.request(dict(action="new",path=tmp_path/"two"))
+    assert compiled(s.root)["reference"] == first
+    await s.request(dict(action="guidance", guidance_revision=0, skills=[], private=True, memory=""))
+    assert not compiled(s.root)["reference"]
+    await s.request(dict(action="connect", format="mcp", mode="read"))
+    p = Profile(s.root,s._token)
+    assert [c["name"] for c in p.schemas()] == ["query_project"]
+    for name in ["edit_project","run_script","trigger_render"]:
+        assert (await p.dispatch(name,{},s.root))["status"] == "error"
+    await s.request(dict(action="disconnect"))
+    assert (await p.dispatch("query_project",{"query":"agent_context"},s.root))["status"] == "error"
+    await s.service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_agent_pixels_boundaries_and_clip(tmp_path):
+    import base64
+    import io
+    import os
+    import sys
+    from PIL import Image, ImageChops
+    exe = Path(os.getenv("ORCA_MONITOR_EXE") or Path(sys.prefix).parent/"OrcaEditor.exe")
+    if not exe.is_file():
+        pytest.skip("Build native release and set ORCA_MONITOR_EXE")
+    s, root, clip = await project(tmp_path)
+    cfg = await s.request(dict(action="connect", format="mcp", mode="live",media=True))
+    settings = json.loads(cfg["config"])["mcpServers"]["openedit"]
+    settings["env"]["ORCA_MONITOR_EXE"] = str(exe)
+    async with (stdio_client(StdioServerParameters(**settings)) as streams, ClientSession(*streams) as mcp):
+        await mcp.initialize()
+        async def query(name, **params):
+            result = await mcp.call_tool("query_project",{"query":name,"params":params})
+            assert not result.isError, result.content[0].text[:500]
+            return json.loads(result.content[0].text), result.content[1:]
+        async def edit(rev,key,**args):
+            result = await mcp.call_tool("edit_project",dict(operation="apply_studio_changes",
+                params=dict(expected_revision=rev,label=key,request_id=key,**args)))
+            assert not result.isError, result.content[0].text[:500]
+        def image(content):
+            return Image.open(io.BytesIO(base64.b64decode(content[0].data))).convert("RGB")
+        await query("agent_context")
+        await edit(1,"grade",ops=[dict(kind="add_effect",target_kind="clip",target_id=clip["id"],effect_type="brightness",params={"value":0.7})])
+        info, before = await query("preview_frame",expected_revision=2,frame=12)
+        _, after = await query("preview_frame",expected_revision=2,frame=24)
+        await edit(2,"title",changes=[dict(kind="caption",object_id="title",data=dict(text="ORCA",start_sec=0.5,end_sec=1))])
+        meta, sheet = await query("contact_sheet",expected_revision=3,frames=[12,24])
+        contact = image(sheet)
+        w,h = image(before).size
+        assert contact.size == (2*w,h) and meta["graph_revision"] == 3
+        assert ImageChops.difference(image(before),contact.crop((0,0,w,h))).getbbox()
+        assert not ImageChops.difference(image(after),contact.crop((w,0,w*2,h))).getbbox()
+        meta, comparison = await query("compare_preview",expected_revision=3,frame=12,before_sha256=info["sha256"])
+        assert meta["before_revision"]==2 and image(comparison).size==(2*w,h)
+        meta, video = await query("preview_clip",expected_revision=3,frame=0,count=48)
+        assert video[0].type == "resource" and video[0].resource.mimeType=="video/mp4"
+        target = tmp_path/"review.mp4"
+        target.write_bytes(base64.b64decode(video[0].resource.blob))
+        subprocess.run(["ffmpeg","-v","error","-xerror","-i",str(target),"-f","null","-"],check=True)
+        assert not (root/".open_edit/exports").exists()
+    await s.service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_watch_folder_transaction_and_retry(tmp_path):
+    s, root, clip = await project(tmp_path)
+    folder = Path((await s.request(dict(action="connect",mode="live",format="files")))["config"])
+    ctx = json.loads((folder/"project.json").read_text("utf8"))
+    params = dict(label="Dim",request_id="grade",expected_revision=1,
+                  ops=[dict(kind="add_effect",target_kind="clip",target_id=clip["id"],effect_type="brightness",params={"value":0.65})])
+    cmd = dict(project_id=ctx["project_id"],context_version=ctx["context_version"],tool="edit_project",
+               arguments=dict(operation="apply_studio_changes",params=params))
+    async def send(i,command):
+        tmp = folder/"changes"/f"{i}.tmp"
+        tmp.write_text(json.dumps(command))
+        await s.request(dict(action="poll", revision=1,pending=[]))
+        assert not (folder/"receipts"/f"{i}.json").exists()
+        tmp.rename(tmp.with_suffix(".json"))
+        await s.request(dict(action="poll", revision=1,pending=[]))
+        return json.loads((folder/"receipts"/f"{i}.json").read_text("utf8"))
+    assert (await send(1,{**cmd,"project_id":"different"}))["status"]=="error"
+    assert (await send(2,cmd))["graph_revision"]==2
+    assert (await send(3,cmd))["duplicate"]
+    params["request_id"]="late"
+    assert (await send(4,cmd))["error_code"]=="stale_revision"
+    assert open_store(root).graph_revision() == 2
+    await s.request(dict(action="disconnect"))
+    assert not s.inbox
+    await s.service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_external_original_move_change_and_collect(tmp_path,monkeypatch):
+    from open_edit.storage.assets import AssetStore
+    monkeypatch.setenv("ORCA_PREFERENCES_DIR", str(tmp_path/"settings"))
+    s=Session()
+    root=tmp_path/"linked"
+    src=tmp_path/"external.mp4"
+    subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=320x180:r=30:d=2",
+                    "-c:v","libx264",str(src)],check=True)
+    await s.request(dict(action="new",path=root))
+    asset=(await s.request(dict(action="link",paths=[src])))["project"]["assets"][0]
+    key=asset["id"]
+    store=AssetStore(root/".open_edit/assets")
+    assert store.path(key)==src and not store._cas_path(key).exists()
+    timeline=(await s.request(dict(action="append",id=key,revision=0)))["project"]["tracks"]
+    moved=tmp_path/"moved.mp4"
+    src.rename(moved)
+    assert (await s.request(dict(action="poll",revision=1,pending=[])))["offline"]
+    assert store.path(key) is None
+    src.write_bytes(b"changed")
+    with pytest.raises(ValueError,match="fingerprint"):
+        await s.request(dict(action="relink",id=key,path=src))
+    state=(await s.request(dict(action="relink",id=key,path=moved)))["project"]
+    timeline[0]["clips"][0]["name"] = moved.name
+    assert state["tracks"]==timeline and state["revision"]==1
+    assert store.path(key)==moved
+    result=await s.request(dict(action="preview",live=True,interactive=True,revision=1))
+    assert result["live"]["frames"]==60
+    await s.request(dict(action="collect",id=key))
+    moved.write_bytes(b"changed")
+    assert store.path(key)==store._cas_path(key)
+    assert not store.get(key).linked
+    await s.service.shutdown()

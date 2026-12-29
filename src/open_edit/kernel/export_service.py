@@ -335,18 +335,25 @@ def capture_export(root: Path, expected_revision: int, settings: ExportSettings)
         # project later drops an asset. Sidecars are mutable and must be copied.
         original = AssetStore(root / ".open_edit/assets")
         target = AssetStore(frozen_data / "assets")
+        referenced = {c.asset_hash for t in project_timeline(root).tracks for c in t.clips if c.asset_hash}
         for asset in list_assets_from_disk(root):
+            if asset.linked and asset.asset_hash not in referenced:
+                continue
             source = original.path(asset.asset_hash)
             if source is None:
                 raise ValueError(f"Missing source media: {asset.asset_hash}")
             dest = target._cas_path(asset.asset_hash)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(source, dest)
-            except OSError:
-                shutil.copy2(source, dest)
+            if asset.linked:
+                if target.store_derived(source) != asset.asset_hash:
+                    raise ValueError("Linked media changed during export. Relink the original.")
+            else:
+                try:
+                    os.link(source, dest)
+                except OSError:
+                    shutil.copy2(source, dest)
             cloned = asset.model_copy(
-                update={"stored_path": str(dest), "proxy_hash": None, "proxy_status": "none"}
+                update={"stored_path": str(dest), "linked": False, "proxy_hash": None, "proxy_status": "none"}
             )
             target._sidecar_path(asset.asset_hash).write_text(
                 cloned.model_dump_json(), encoding="utf-8"

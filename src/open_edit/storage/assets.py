@@ -45,13 +45,43 @@ def _cas_member(root: Path, asset_hash: str, suffix: str = "") -> Path:
     return dest
 
 
+def _link_record(root: Path, key: str) -> Path:
+    # A portable sidecar cannot authorize reading an arbitrary local path.
+    # Only a file chosen on this device is eligible as an external original.
+    if not _valid_key(key):
+        raise ValueError("Invalid asset hash")
+    home = Path(os.environ.get("ORCA_PREFERENCES_DIR") or Path.home()/".open-edit")
+    project = hashlib.sha256(os.path.normcase(str(root.resolve())).encode()).hexdigest()
+    return home / "links" / project / (key + ".json")
+
+
+def _stamp(source):
+    s = source.stat()
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
+
+
+def linked_source(root, key):
+    record = _link_record(root,key)
+    try:
+        entry = json.loads(record.read_bytes())
+        source = Path(entry["path"])
+        if source.is_file() and _stamp(source) == entry["stamp"]:
+            return source
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
 def _read_metadata(sidecar: Path, path: Path, key: str) -> Asset:
     value = Asset.model_validate_json(sidecar.read_text(encoding="utf-8"))
     if value.asset_hash != key:
         raise ValueError("Asset metadata does not match its storage key")
     # stored_path is a hint recorded by an older installation. The current
     # project's content-addressed location is authoritative after relocation.
-    return value.model_copy(update={"stored_path": str(path)})
+    if value.linked and not path.is_file():
+        external = linked_source(sidecar.parent.parent, key)
+        return value.model_copy(update={"stored_path": str(external) if external else ""})
+    return value.model_copy(update={"stored_path": str(path), "linked": False})
 
 
 def _hash_file(path: Path) -> str:
@@ -389,13 +419,65 @@ class AssetStore:
             assets.append(asset)
         return assets
 
+    def link(self, source_path, *, expected_hash=None):
+        source = Path(source_path).expanduser().resolve(strict=True)
+        if not source.is_file() or source.is_relative_to(self.assets_dir.parent.resolve()):
+            raise ValueError("Choose an external media file")
+        stamp = _stamp(source)
+        key = _hash_file(source)
+        if expected_hash is not None and key != expected_hash:
+            raise ValueError("Different media fingerprint. Choose the original or replace the selected clip explicitly.")
+        dest, sidecar = self._cas_path(key), self._sidecar_path(key)
+        dest.parent.mkdir(exist_ok=True,parents=True)
+        info = _probe_media(str(source))
+        if _stamp(source) != stamp:
+            raise ValueError("Media changed during linking")
+        with _sidecar_writer(dest.parent):
+            if dest.is_file():
+                return self.get(key)
+            if sidecar.is_file():
+                asset = _read_metadata(sidecar, dest, key).model_copy(update={
+                    "original_path":str(source), "stored_path":str(source), "linked":True})
+            else:
+                asset = Asset(asset_hash=key,content_hash=key,original_path=str(source),
+                              stored_path=str(source), linked=True, **info)
+            record = _link_record(self.assets_dir,key)
+            record.parent.mkdir(exist_ok=True,parents=True)
+            with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=record.parent,delete=False) as f:
+                json.dump(dict(path=str(source),stamp=stamp),f)
+            os.replace(f.name,record)
+            _publish_metadata(sidecar,asset)
+        _maybe_enqueue_source_proxy(self.assets_dir, asset)
+        return asset
+
+    def collect(self, key):
+        source = self.path(key)
+        if source is None:
+            raise ValueError("Relink the missing original first")
+        dest = self._cas_path(key)
+        if source != dest:
+            with _staged_source(self.assets_dir, source) as (staged,digest):
+                if digest != key:
+                    raise ValueError("Original content changed")
+                with _sidecar_writer(dest.parent):
+                    sidecar = self._sidecar_path(key)
+                    asset = _read_metadata(sidecar,dest,key)
+                    if not dest.exists():
+                        os.replace(staged,dest)
+                    _publish_metadata(sidecar,asset.model_copy(update={"linked":False,"stored_path":str(dest)}))
+                    _link_record(self.assets_dir,key).unlink(missing_ok=True)
+
     def get(self, asset_hash: str) -> Asset | None:
         if not _valid_key(asset_hash):
             return None
         path = self._cas_path(asset_hash)
-        if not path.is_file():
-            return None
         sidecar = self._sidecar_path(asset_hash)
+        if not path.is_file():
+            if sidecar.is_file():
+                value = _read_metadata(sidecar,path,asset_hash)
+                if value.linked and value.stored_path:
+                    return value
+            return None
         if sidecar.exists():
             return _read_metadata(sidecar, path, asset_hash)
         media_info = _probe_media(str(path))
@@ -419,7 +501,14 @@ class AssetStore:
         if not _valid_key(asset_hash):
             return None
         p = self._cas_path(asset_hash)
-        return p if p.is_file() else None
+        if p.is_file():
+            return p
+        sidecar = self._sidecar_path(asset_hash)
+        if sidecar.is_file():
+            value = _read_metadata(sidecar,p,asset_hash)
+            if value.linked and value.stored_path:
+                return Path(value.stored_path)
+        return None
 
     def store_derived(self, source_path: str | Path) -> str:
         """Store a completed derived file in the CAS without a sidecar."""

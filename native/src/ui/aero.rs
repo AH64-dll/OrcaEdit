@@ -476,7 +476,12 @@ fn library(s: &Editor) -> El {
                         })),
                 );
             }
+            if !s.project.is_null() {
+                body = body.child(row().gap(6.).child(control("link","Link",Blue,|s,tx|dialog(s,tx,"link")))
+                    .child(control("copy-media","Copy",Glass,|s,tx|dialog(s,tx,"import"))));
+            }
             for a in assets {
+                if a["linked"] == true { body = body.child(linked_controls(a)); }
                 let id = a["id"].clone();
                 body = body
                     .child(

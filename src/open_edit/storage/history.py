@@ -151,6 +151,8 @@ def step(store: EditGraphStore, direction: str, expected_revision: int) -> dict:
             store._save_authoring_source(conn, (format, source))
         # Hash-keyed snapshots remain valid for their recorded revision and
         # allow previews to compare Undo/Redo changes with the previous cut.
+        from open_edit.storage.live_events import publish
+        publish(conn, current, row["action_id"], "user", row["request_id"], [], object_changes, direction)
         return {'graph_revision': revision, 'changed': True, 'label': row['label'], **summary(conn)}
 
 

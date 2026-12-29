@@ -286,6 +286,8 @@ class EditGraphStore:
         sequences: list[int] = []
         with _APPEND_LOCK, self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            from open_edit.storage import live_events
+            live_events.authorize(conn)
             current_revision = self._revision_in(conn)
             if expected_revision is not None and current_revision != expected_revision:
                 raise GraphRevisionConflict(expected_revision, current_revision)
@@ -361,11 +363,18 @@ class EditGraphStore:
             action_id = _history.record(conn, ops, action_label, current_revision,
                             object_changes=object_changes, author=author, request_id=request_id,
                             status_changes=status_changes, reverted_targets=reverted_targets)
+            live_events.publish(conn, current_revision, action_id, action_author, request_id, ops, object_changes)
             # Snapshots are keyed by graph hash. Retain prior revisions for
             # localized preview comparisons; a changed graph cannot hit them.
             if receipt is not None:
                 receipt.update(graph_revision=self._revision_in(conn), changed=True, action_id=action_id,
                                changed_object_ids=[change['object_id'] for change in object_changes])
+                if live_events.request_hash.get():
+                    import json
+                    record = dict(hash=live_events.request_hash.get(),
+                                  receipt=dict(status="ok", request_id=request_id, **receipt))
+                    conn.execute("INSERT INTO project_meta(key,value) VALUES(?,?)",
+                                 ("live_request:" + request_id, json.dumps(record)))
         return sequences
 
     def studio_snapshot(self, kind: str | None = None) -> dict:

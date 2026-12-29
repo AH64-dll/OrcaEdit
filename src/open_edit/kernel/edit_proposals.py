@@ -81,6 +81,8 @@ def propose_studio_changes(project_path: Path, *, expected_revision: int, label:
     proposal_id = uuid4().hex
     with store._conn() as conn:
         conn.execute('BEGIN IMMEDIATE')
+        from open_edit.storage.live_events import authorize
+        authorize(conn)
         actual = store._revision_in(conn)
         if actual != expected_revision:
             raise GraphRevisionConflict(expected_revision, actual)

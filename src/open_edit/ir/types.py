@@ -140,6 +140,7 @@ class Asset(BaseModel):
     asset_hash: str
     original_path: str
     stored_path: str
+    linked: bool = False
     type: Literal["video", "audio", "image"]
     duration_sec: float = 0.0
     fps: float | None = None

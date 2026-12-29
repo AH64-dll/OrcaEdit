@@ -30,6 +30,9 @@ from open_edit.kernel.project_guidance import Guidance, read_guidance, save_guid
 from open_edit.kernel.render_jobs import RenderJobService
 from open_edit.kernel.studio_service import commit_studio, save_editing_selection
 from open_edit.mcp.config import host_config
+from open_edit.mcp import connection
+from open_edit.kernel import project_guidance as guidance
+from open_edit.kernel.request_history import revert_request
 from open_edit.storage.edit_graph import GraphRevisionConflict
 
 
@@ -61,6 +64,9 @@ def project_state(root: Path) -> dict:
             "width": a.width,
             "height": a.height,
             "fps": a.fps,
+            "linked": a.linked,
+            "online": bool(a.stored_path and Path(a.stored_path).is_file()),
+            "proxy": a.proxy_status,
         }
         for a in assets.values()
     ]
@@ -109,6 +115,9 @@ def project_state(root: Path) -> dict:
         "history": history["actions"][-100:],
         "proposals": get_edit_proposals(root)["proposals"],
         "guidance": read_guidance(root).model_dump(mode="json"),
+        "defaults": guidance.read_defaults().model_dump(mode="json"),
+        "context_version": guidance.compiled(root)["context_version"],
+        "agent": connection.status(root),
     }
 
 
@@ -208,10 +217,23 @@ class Session:
         self.job = None
         self._play_dir = None
         self._last_preview = None
+        self._reader = None
+        self._token = None
+        self.inbox = None
+        self._links = {}
+        self._next_check = 0
+
+    def remember_links(self, state):
+        self._links = {a["id"]:a["online"] for a in state["assets"] if a["linked"]}
+
+    def close_inbox(self):
+        if self.inbox:
+            self.inbox.profile.close()
+            self.inbox = None
 
     async def request(self, req: dict) -> dict:
         action = req["action"]
-        if self.job and action not in ("poll", "cancel"):
+        if self.job and (self.job.mode != "final" or action in ("open", "new", "export")) and action not in ("poll", "cancel", "disconnect", "stop"):
             raise ValueError("Finish or cancel the render first.")
         if action in ("open", "new"):
             path = Path(req["path"]).expanduser().resolve()
@@ -229,9 +251,18 @@ class Session:
                     "Choose the project folder containing .open_edit/edit_graph.db."
                 )
             state = project_state(path)
+            if self.root and self.root != path:
+                connection.disconnect(self.root)
+                self._token = None
+                self.close_inbox()
+            if self._reader is not None:
+                self._reader.close()
+            import sqlite3
+            self._reader = sqlite3.connect(path/".open_edit/edit_graph.db", isolation_level=None)
             self.root = path
             self._last_preview = None
-            return {"project": state, "message": "Project opened"}
+            self.remember_links(state)
+            return {"project": state, "choices": guidance.choices(), "message": "Project opened"}
         root = self.root
         if root is None:
             raise ValueError("Open a project first.")
@@ -252,11 +283,13 @@ class Session:
                     # A monitor-only resource failure should leave the full
                     # compositor available for the same validated revision.
                     try:
-                        live = prepare_monitor(root, timeline, assets, Path(self._play_dir.name), settings)
+                        live = prepare_monitor(root, timeline, assets, Path(self._play_dir.name), settings, force_live=bool(req.get("interactive")))
                     except (OSError, ValueError, KeyError, RuntimeError):
                         live = None
                     if live and open_store(root).graph_revision() == current:
-                        return {"live": live, "message": "Live preview"}
+                        return {"live": live, "preview_revision": current, "message": "Live preview"}
+                    if open_store(root).graph_revision() != current:
+                        return {"project": project_state(root), "superseded": True}
                 if self._last_preview is not None:
                     key, path, stamp = self._last_preview
                     if key == (root, rev) and path.is_file() and path.stat().st_mtime_ns == stamp:
@@ -300,6 +333,8 @@ class Session:
                     "export": capture_export(root, rev, ExportSettings(**settings))
                 }
             try:
+                if self.job:
+                    raise ValueError("A rendered preview will be available after export")
                 self.job = self.service.enqueue(
                     root.name,
                     root,
@@ -349,6 +384,33 @@ class Session:
             self._last_preview = ((root, job.graph_revision), path, path.stat().st_mtime_ns)
             return {"preview": job.output_path, "message": "Preview ready"}
         if action == "poll":
+            if self.inbox:
+                try:
+                    await self.inbox.tick()
+                except Exception:
+                    self.close_inbox()
+                    raise
+            # A held WAL reader avoids opening the graph and running migrations
+            # on every display tick. Read the committed revision, never mtimes.
+            if self._links:
+                import time
+                if time.monotonic() >= self._next_check:
+                    self._next_check = time.monotonic()+0.75
+                    from open_edit.storage.assets import linked_source
+                    if any(bool(linked_source(root/".open_edit/assets",k)) != v for k,v in self._links.items()):
+                        state = project_state(root)
+                        self.remember_links(state)
+                        return {"project":state, "offline":not all(self._links.values()), "message":"Linked media changed. Check the media panel."}
+            if "serial" in req:
+                meta = dict(self._reader.execute(
+                    "SELECT key,value FROM project_meta WHERE key IN ('graph_revision',?)", (connection.KEY,)))
+                agent = json.loads(meta.get(connection.KEY, "{}"))
+                pending = [p[0] for p in self._reader.execute(
+                    "SELECT proposal_id FROM edit_proposals WHERE state='pending' ORDER BY rowid DESC")]
+                if (rev == int(meta.get("graph_revision", 0)) and req.get("pending") == pending
+                        and req["serial"] == agent.get("serial")):
+                    return {}
+                return {"project": project_state(root), "message": "Project updated"}
             inbox = get_edit_proposals(root)
             if inbox["graph_revision"] == rev and req.get("pending") == [
                 p["proposal_id"] for p in inbox["proposals"]
@@ -389,6 +451,32 @@ class Session:
                 )
             )
             return {"message": "Saved instruction for the agent"}
+        if action == "connect":
+            self.close_inbox()
+            self._token = connection.connect(root, req["mode"], req["format"], media=req.get("media", False))
+            if req["format"] == "files":
+                from open_edit.mcp.inbox import Inbox
+                self.inbox = Inbox(root,self._token)
+                return {"project": project_state(root), "config": str(self.inbox.folder)}
+            config = host_config(root, req["format"], bundled_skills=True, session_token=self._token)
+            return {"project": project_state(root), "config": config}
+        if action in ("disconnect", "stop"):
+            self.close_inbox()
+            connection.disconnect(root, stop=action == "stop")
+            self._token = None
+            return {"project": project_state(root), "message": "Agent access revoked"}
+        if action == "message":
+            save_editing_selection(root, expected_revision=rev, selected_ids=[req["id"]] if req.get("id") else [],
+                                   annotation_ids=[], document_id=None, playhead_sec=req["time"])
+            connection.post(root, req["text"], time_sec=req["time"], context_version=guidance.compiled(root)["context_version"])
+            if self.inbox:
+                self.inbox.snapshot()
+            return {"project": project_state(root), "message": "Request saved for connected agent"}
+        if action in ("check_revert", "revert"):
+            result = revert_request(root, expected_revision=rev, request_id=req["id"], preview=action == "check_revert")
+            if action == "check_revert" or not result["can_revert"]:
+                return {"inverse": result, "message": "Review the inverse before applying"}
+            return {"project": project_state(root), "message": "Agent request undone"}
         if action == "config":
             return {
                 "config": host_config(
@@ -408,7 +496,29 @@ class Session:
             )
             return {"message": "Selection and playhead shared with the project agent"}
         message = "Saved"
-        if action == "import":
+        if action in ("link","relink","collect","replace"):
+            from open_edit.storage.assets import AssetStore
+            media = AssetStore(root/".open_edit/assets")
+            if action == "collect":
+                media.collect(req["id"])
+                message = "Original copied into project"
+            elif action == "relink":
+                media.link(req["path"], expected_hash=req["id"])
+                message = "Original reconnected"
+            elif action == "replace":
+                item = media.link(req["path"])
+                current, timeline, assets = _project_snapshot(root)
+                clip = next(c for t in timeline.tracks for c in t.clips if c.clip_id == req["id"])
+                if item.type != assets[clip.asset_hash].type or (item.type!="image" and item.duration_sec < clip.out_point_sec):
+                    raise ValueError("Choose matching media long enough to cover the trim")
+                commit_studio(root,expected_revision=rev,changes=[],label="Replace selected source",
+                              ops=[dict(kind="replace_clip_source",clip_id=req["id"],new_asset_hash=item.asset_hash)])
+                message = "Replaced selected clip. The previous source is preserved."
+            else:
+                for file in req["paths"]:
+                    media.link(file)
+                message = "Linked originals"
+        elif action == "import":
             result = ingest_local(
                 {"paths": req["paths"], "transcribe": False}, str(root)
             )
@@ -427,17 +537,30 @@ class Session:
             )
         elif action in ("undo", "redo"):
             open_store(root).history_step(action, rev)
+        elif action == "defaults":
+            guidance.save_defaults(req["defaults_revision"], req["memory"], req["skills"])
         elif action == "guidance":
             saved = read_guidance(root).guidance.model_dump()
             saved.update(memory=req["memory"], remember=bool(req["memory"].strip()))
             if not saved["remember"]:
                 saved["memory"] = ""
-            if req.get("skill") and req["skill"] != "custom":
+            if "skills" in req:
+                saved.update(skills=req["skills"], disabled_skills=req.get("disabled_skills", []),
+                             exclude_global=req.get("private", False))
+                if saved["skill"] != "custom" or req.get("clear_custom"):
+                    saved.update(skill="none", markdown="", filename="")
+                if req.get("markdown"):
+                    saved.update(skill="custom", markdown=req["markdown"], filename=req["filename"])
+            elif req.get("skill") and req["skill"] != "custom":
                 saved.update(skill=req["skill"], markdown="", filename="")
             save_guidance(root, req["guidance_revision"], Guidance(**saved))
         elif action != "refresh":
             edit(root, req)
-        return {"project": project_state(root), "message": message}
+        if self.inbox and action in ("defaults","guidance","import","link","relink"):
+            self.inbox.snapshot()
+        state = project_state(root)
+        self.remember_links(state)
+        return {"project": state, "message": message}
 
 
 async def serve():
@@ -456,6 +579,7 @@ async def serve():
                 data = json.dumps({"error": str(exc)[:2000] or type(exc).__name__})
             print(data, file=output, flush=True)
     finally:
+        session.close_inbox()
         await session.service.shutdown()
 
 
