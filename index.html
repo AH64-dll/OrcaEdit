@@ -104,7 +104,7 @@
               </svg>
               <span class="ws-app-name"><strong>Orca</strong> <span>Editor</span></span>
               <span class="ws-sep" aria-hidden="true"></span>
-              <span class="ws-project-pill">kinetic-trailer</span>
+              <span class="ws-project-pill">orca-editor-intro</span>
               <span class="ws-mode-badge">Review &middot; MCP</span>
             </div>
             <div class="ws-title-right">
@@ -125,35 +125,49 @@
             <aside class="ws-pane ws-library" aria-label="Project media bin">
               <div class="pane-rail">
                 <span>Media library</span>
-                <span class="rail-meta">4 assets</span>
+                <span class="rail-meta">7 assets</span>
               </div>
               <div class="ws-asset-list">
-                <button type="button" class="ws-asset is-selected" data-seek="0" data-clip="v1-intro">
+                <button type="button" class="ws-asset is-selected" data-seek="0" data-clip="v1-open">
                   <span class="asset-kind asset-kind-video">V</span>
                   <span class="asset-info">
-                    <strong>intro-kinetic-4k.mp4</strong>
-                    <span>video &middot; 00:03.20</span>
+                    <strong>01-aero-opening.mp4</strong>
+                    <span>video &middot; 00:02.60</span>
                   </span>
                 </button>
-                <button type="button" class="ws-asset" data-seek="3.2" data-clip="v1-edit">
+                <button type="button" class="ws-asset" data-seek="2.6" data-clip="v1-cut">
                   <span class="asset-kind asset-kind-video">V</span>
                   <span class="asset-info">
-                    <strong>timeline-cut-60fps.mp4</strong>
-                    <span>video &middot; 00:06.80</span>
+                    <strong>02-workstation-cut.mp4</strong>
+                    <span>video &middot; 00:02.80</span>
                   </span>
                 </button>
-                <button type="button" class="ws-asset" data-seek="2.1" data-clip="v2-titles">
-                  <span class="asset-kind asset-kind-gfx">G</span>
+                <button type="button" class="ws-asset" data-seek="5.4" data-clip="v1-morph">
+                  <span class="asset-kind asset-kind-video">V</span>
                   <span class="asset-info">
-                    <strong>title-cards.jsx</strong>
-                    <span>graphics &middot; 00:06.40</span>
+                    <strong>03-theme-morph.mp4</strong>
+                    <span>video &middot; 00:02.60</span>
+                  </span>
+                </button>
+                <button type="button" class="ws-asset" data-seek="8.0" data-clip="v1-gpu">
+                  <span class="asset-kind asset-kind-gfx">V</span>
+                  <span class="asset-info">
+                    <strong>04-agent-gpu.mp4</strong>
+                    <span>video &middot; 00:02.30</span>
+                  </span>
+                </button>
+                <button type="button" class="ws-asset" data-seek="10.3" data-clip="v1-end">
+                  <span class="asset-kind asset-kind-video">V</span>
+                  <span class="asset-info">
+                    <strong>05-endcard.mp4</strong>
+                    <span>video &middot; 00:01.70</span>
                   </span>
                 </button>
                 <button type="button" class="ws-asset" data-seek="0" data-clip="a1-score">
                   <span class="asset-kind asset-kind-audio">A</span>
                   <span class="asset-info">
-                    <strong>score-stereo-48k.wav</strong>
-                    <span>audio &middot; 00:10.00</span>
+                    <strong>score-orca-intro-48k.wav</strong>
+                    <span>audio &middot; 00:12.00</span>
                   </span>
                 </button>
               </div>
@@ -170,10 +184,10 @@
               </div>
               <div class="stage-surround">
                 <div class="stage-screen">
-                  <video id="trailer" playsinline preload="metadata" width="1920" height="1080" poster="media/poster.png" aria-label="Orca Editor demo trailer">
-                    <source src="media/openedit-trailer.mp4" type="video/mp4">
+                  <video id="trailer" playsinline preload="metadata" width="1920" height="1080" poster="media/poster.png" aria-label="Orca Editor official intro sequence">
+                    <source src="media/orca-editor-intro.mp4" type="video/mp4">
                     <track kind="captions" src="media/trailer-en.vtt" srclang="en" label="English">
-                    Your browser cannot play this video. <a href="media/openedit-trailer.mp4">Download the MP4</a>.
+                    Your browser cannot play this video. <a href="media/orca-editor-intro.mp4">Download the MP4</a>.
                   </video>
                 </div>
               </div>
@@ -185,9 +199,9 @@
                 </div>
                 <div class="transport-time">
                   <strong id="time-current">00:00.00</strong>
-                  <span id="time-total">/ 00:10.00</span>
+                  <span id="time-total">/ 00:12.00</span>
                 </div>
-                <input id="seek-slider" class="seek-slider" type="range" min="0" max="10" step="0.01" value="0" aria-label="Seek playback position">
+                <input id="seek-slider" class="seek-slider" type="range" min="0" max="12" step="0.01" value="0" aria-label="Seek playback position">
                 <button type="button" class="btn btn-flat btn-mute" id="btn-mute" aria-pressed="false">Sound</button>
               </div>
             </div>
@@ -196,23 +210,23 @@
             <aside class="ws-pane ws-inspector" aria-label="Clip inspector">
               <div class="pane-rail">
                 <span>Inspector</span>
-                <span class="rail-meta">Revision 14</span>
+                <span class="rail-meta">Revision 7</span>
               </div>
               <div class="inspector-body">
                 <p class="panel-eyebrow">SELECTED CLIP</p>
-                <p class="inspector-title" id="insp-name">intro-kinetic-4k.mp4</p>
+                <p class="inspector-title" id="insp-name">01-aero-opening.mp4</p>
                 <dl class="prop-list">
                   <div><dt>Track</dt><dd id="insp-track">V1</dd></div>
                   <div><dt>Position</dt><dd id="insp-start">00:00.00</dd></div>
-                  <div><dt>Duration</dt><dd id="insp-len">00:03.20</dd></div>
-                  <div><dt>Effects</dt><dd id="insp-fx">brightness 0.63</dd></div>
-                  <div><dt>Pipeline</dt><dd id="insp-pipe">NV12 Live &middot; CUDA</dd></div>
+                  <div><dt>Duration</dt><dd id="insp-len">00:02.60</dd></div>
+                  <div><dt>Scene</dt><dd id="insp-fx">Aero specular chrome</dd></div>
+                  <div><dt>Pipeline</dt><dd id="insp-pipe">h264_nvenc &middot; Rec.709</dd></div>
                 </dl>
                 <div class="panel-divider"></div>
-                <p class="panel-eyebrow">AGENT PROPOSAL #14</p>
-                <p class="inspector-note">Tighten cut at 00:03.20, add Rec.709 captions, verify audio sync.</p>
+                <p class="panel-eyebrow">BUILT IN ORCA EDITOR</p>
+                <p class="inspector-note">Assembled via MCP pillar tools across V1 + A1 + A2 and exported directly with NVENC.</p>
                 <div class="inspector-actions">
-                  <span class="status-pill">Approved</span>
+                  <span class="status-pill">Verified</span>
                   <span class="rail-meta">60 fps &middot; 48 kHz</span>
                 </div>
               </div>
@@ -233,31 +247,30 @@
                 <div class="tl-track-key tl-ruler-key">Tracks <span>1&times;</span></div>
                 <div class="tl-ruler" id="tl-ruler">
                   <span style="left:0%">00:00</span>
-                  <span style="left:25%">00:02.50</span>
-                  <span style="left:50%">00:05.00</span>
-                  <span style="left:75%">00:07.50</span>
+                  <span style="left:25%">00:03.00</span>
+                  <span style="left:50%">00:06.00</span>
+                  <span style="left:75%">00:09.00</span>
                   <div class="tl-playhead-cap" id="tl-playhead-cap" style="left:0%"></div>
-                </div>
-              </div>
-
-              <div class="tl-lane-row">
-                <div class="tl-track-key"><span class="track-badge track-badge-v">V</span> V2</div>
-                <div class="tl-lane" data-track-lane>
-                  <button type="button" class="tl-clip tl-clip-video" data-clip-id="v2-titles" data-start="2.1" data-len="6.4" data-track="V2" data-name="title-cards.jsx" data-fx="overlay_cuda" style="left:21%;width:64%">
-                    <span class="clip-label">title-cards.jsx</span>
-                  </button>
-                  <div class="tl-playhead-line" data-playhead-line style="left:0%"></div>
                 </div>
               </div>
 
               <div class="tl-lane-row">
                 <div class="tl-track-key"><span class="track-badge track-badge-v">V</span> V1</div>
                 <div class="tl-lane" data-track-lane>
-                  <button type="button" class="tl-clip tl-clip-video is-selected" data-clip-id="v1-intro" data-start="0" data-len="3.2" data-track="V1" data-name="intro-kinetic-4k.mp4" data-fx="brightness 0.63" style="left:0%;width:31.5%">
-                    <span class="clip-label">intro-kinetic-4k.mp4</span>
+                  <button type="button" class="tl-clip tl-clip-video is-selected" data-clip-id="v1-open" data-start="0" data-len="2.6" data-track="V1" data-name="01-aero-opening.mp4" data-fx="Aero specular chrome" style="left:0%;width:21.4%">
+                    <span class="clip-label">01-aero-opening</span>
                   </button>
-                  <button type="button" class="tl-clip tl-clip-video" data-clip-id="v1-edit" data-start="3.2" data-len="6.8" data-track="V1" data-name="timeline-cut-60fps.mp4" data-fx="color_grade + captions" style="left:32%;width:68%">
-                    <span class="clip-label">timeline-cut-60fps.mp4</span>
+                  <button type="button" class="tl-clip tl-clip-video" data-clip-id="v1-cut" data-start="2.6" data-len="2.8" data-track="V1" data-name="02-workstation-cut.mp4" data-fx="Aero split cut @ 3.90s" style="left:21.7%;width:23.1%">
+                    <span class="clip-label">02-workstation-cut</span>
+                  </button>
+                  <button type="button" class="tl-clip tl-clip-video" data-clip-id="v1-morph" data-start="5.4" data-len="2.6" data-track="V1" data-name="03-theme-morph.mp4" data-fx="Aero -> Minimal wipe" style="left:45%;width:21.4%">
+                    <span class="clip-label">03-theme-morph</span>
+                  </button>
+                  <button type="button" class="tl-clip tl-clip-video" data-clip-id="v1-gpu" data-start="8.0" data-len="2.3" data-track="V1" data-name="04-agent-gpu.mp4" data-fx="MCP approve + CUDA" style="left:66.7%;width:18.9%">
+                    <span class="clip-label">04-agent-gpu</span>
+                  </button>
+                  <button type="button" class="tl-clip tl-clip-video" data-clip-id="v1-end" data-start="10.3" data-len="1.7" data-track="V1" data-name="05-endcard.mp4" data-fx="Dual-mark resolve" style="left:85.8%;width:14.2%">
+                    <span class="clip-label">05-endcard</span>
                   </button>
                   <div class="tl-playhead-line" data-playhead-line style="left:0%"></div>
                 </div>
@@ -266,8 +279,18 @@
               <div class="tl-lane-row">
                 <div class="tl-track-key"><span class="track-badge track-badge-a">A</span> A1</div>
                 <div class="tl-lane" data-track-lane>
-                  <button type="button" class="tl-clip tl-clip-audio" data-clip-id="a1-score" data-start="0" data-len="10" data-track="A1" data-name="score-stereo-48k.wav" data-fx="direct amix · 48 kHz" style="left:0%;width:100%">
-                    <span class="clip-label">score-stereo-48k.wav</span>
+                  <button type="button" class="tl-clip tl-clip-audio" data-clip-id="a1-score" data-start="0" data-len="12" data-track="A1" data-name="score-orca-intro-48k.wav" data-fx="Direct amix · 48 kHz" style="left:0%;width:100%">
+                    <span class="clip-label">score-orca-intro-48k.wav</span>
+                  </button>
+                  <div class="tl-playhead-line" data-playhead-line style="left:0%"></div>
+                </div>
+              </div>
+
+              <div class="tl-lane-row">
+                <div class="tl-track-key"><span class="track-badge track-badge-a">A</span> A2</div>
+                <div class="tl-lane" data-track-lane>
+                  <button type="button" class="tl-clip tl-clip-audio" data-clip-id="a2-sfx" data-start="0" data-len="12" data-track="A2" data-name="sfx-orca-cues-48k.wav" data-fx="Frame-synced UI cues" style="left:0%;width:100%">
+                    <span class="clip-label">sfx-orca-cues-48k.wav</span>
                   </button>
                   <div class="tl-playhead-line" data-playhead-line style="left:0%"></div>
                 </div>
@@ -276,10 +299,10 @@
           </div>
 
           <div class="ws-footer">
-            <span class="ws-footnote">10-second 1080p / 60 fps demo authored through Orca&rsquo;s MCP tools and exported natively.</span>
+            <span class="ws-footnote">12-second 1080p / 60 fps intro assembled via Orca&rsquo;s MCP tools and exported with NVENC.</span>
             <div class="ws-foot-links">
-              <a href="media/openedit-trailer.mp4" download="OrcaEditor-Demo-1080p60.mp4">Download MP4</a>
-              <a href="media/openedit-kinetic-project.zip" download="OrcaEditor-Demo-Project.zip">Editable project (.zip)</a>
+              <a href="media/orca-editor-intro.mp4" download="OrcaEditor-Intro-1080p60.mp4">Download MP4</a>
+              <a href="media/orca-editor-intro-project.zip" download="OrcaEditor-Intro-Project.zip">Editable Orca project (.zip)</a>
             </div>
           </div>
         </div>

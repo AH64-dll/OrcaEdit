@@ -25,7 +25,7 @@
 
   let playheadSec = 0;
   let pendingSeek = null;
-  let selectedClipId = 'v1-intro';
+  let selectedClipId = 'v1-open';
   let clearToast;
 
   function notify(msg) {
@@ -56,7 +56,7 @@
   }
 
   function duration() {
-    return (video && Number.isFinite(video.duration) && video.duration > 0) ? video.duration : 10;
+    return (video && Number.isFinite(video.duration) && video.duration > 0) ? video.duration : 12;
   }
 
   function renderPlayhead(sec) {
