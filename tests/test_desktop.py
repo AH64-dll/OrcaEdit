@@ -779,3 +779,42 @@ async def test_mixed_audio_cut_preview_and_cancel(tmp_path):
     finally:
         profile.close()
         await s.service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_preview_clip_with_audio(tmp_path):
+    import base64
+    import os
+    import sys
+
+    exe = Path(os.getenv("ORCA_MONITOR_EXE") or Path(sys.prefix).parent / "OrcaEditor.exe")
+    if not exe.is_file():
+        pytest.skip("Build native release and set ORCA_MONITOR_EXE")
+    s, root, _ = await project(tmp_path)
+    audio = tmp_path / "tone.wav"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=2:r=48000", str(audio)], check=True
+    )
+    assets = (await s.request(dict(action="import", paths=[str(audio)])))["project"]["assets"]
+    tone = next(a for a in assets if a["kind"] == "audio")
+    await s.request(dict(action="append", revision=1, id=tone["id"]))
+    cfg = await s.request(dict(action="connect", format="mcp", mode="live", media=True))
+    settings = json.loads(cfg["config"])["mcpServers"]["openedit"]
+    settings["env"]["ORCA_MONITOR_EXE"] = str(exe)
+    async with stdio_client(StdioServerParameters(**settings)) as streams, ClientSession(*streams) as mcp:
+        await mcp.initialize()
+        res = await asyncio.wait_for(
+            mcp.call_tool(
+                "query_project",
+                {"query": "preview_clip", "params": {"expected_revision": 2, "frame": 6, "count": 12}},
+            ),
+            timeout=15,
+        )
+        assert not res.isError, res.content[0].text[:500]
+        meta = json.loads(res.content[0].text)
+        assert meta.get("audio") and len(meta.get("waveform_peak", [])) == 64
+        assert min(meta["waveform_peak"]) > 0.01
+        movie = tmp_path / "stdio_audio.mp4"
+        movie.write_bytes(base64.b64decode(res.content[1].resource.blob))
+        subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(movie), "-f", "null", "-"], check=True)
+    await s.service.shutdown()

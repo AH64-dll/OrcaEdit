@@ -66,10 +66,26 @@ def _audio(plan, start, seconds, path):
 
 
 def _audio_summary(root, revision, pcm, start, end):
-    import numpy as np
+    from array import array
 
-    samples = np.fromfile(pcm, dtype="<i2").astype(float)
-    bins = [round(float(np.abs(x).max(initial=0)) / 32768, 3) for x in np.array_split(samples, 64)]
+    raw = Path(pcm).read_bytes()
+    samples = array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) & 1)])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    n = len(samples)
+    base, extra = divmod(n, 64)
+    bins = []
+    pos = 0
+    for i in range(64):
+        size = base + (1 if i < extra else 0)
+        if size:
+            chunk = samples[pos : pos + size]
+            peak = max(abs(min(chunk)), abs(max(chunk)))
+            bins.append(round(peak / 32768.0, 3))
+        else:
+            bins.append(0.0)
+        pos += size
     actual, timeline, assets = _project_snapshot(root)
     if revision != actual:
         raise GraphRevisionConflict(revision, actual)
