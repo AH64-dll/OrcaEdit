@@ -176,7 +176,7 @@ class TriggerRenderArgs(BaseModel):
     crf: int | None = Field(default=None, ge=0, le=51)
     vb: str | None = None
     preset: str | None = None
-    scale: str | None = None
+    scale: str | None = Field(default=None, description="Size such as 1280x720 or 1080x1920. Default 1920x1080; make_video follows the picture.")
     codec: Literal["h264", "hevc", "av1"] | None = None
 
 

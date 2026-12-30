@@ -119,7 +119,7 @@ def references(op, timeline: Timeline) -> list[str]:
             for name, value in op.params.items():
                 param = spec.params.get(name) if spec else None
                 if param is None:
-                    return [f'Unknown effect parameter {name}']
+                    return [f'Unknown effect parameter {name}. {effect.effect_type} has: {", ".join(spec.params) if spec and spec.params else "no parameters"}']
                 if param.type in ('float', 'int'):
                     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                         return [f'{name} must be finite']

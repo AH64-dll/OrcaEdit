@@ -32,6 +32,10 @@ HELPER = Path(__file__).with_name("scene_page.js")
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+_GUARD = ('exec 3<&0; "$@" </dev/null & browser=$!; { read -r _ <&3; kill "$browser"; } 2>/dev/null & '
+          'wait "$browser"; kill $! 2>/dev/null')
+
+
 class SceneError(RuntimeError):
     """The scene cannot be opened or drawn. The text says what to change."""
 
@@ -90,8 +94,12 @@ class ScenePage:
                    "--force-color-profile=srgb", "--disable-gpu-vsync", "--disable-frame-rate-limit", "--font-render-hinting=none", "--disable-dev-shm-usage"]
         if sys.platform == "linux" and os.geteuid() == 0:
             command.append("--no-sandbox")  # Chrome refuses to start as root otherwise
-        self._process = subprocess.Popen([*command, "about:blank"], stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        command.append("about:blank")
+        if os.name == "posix":
+            # The shell holds one end of a pipe from this process. When this process
+            # ends for any reason, even a crash, the pipe closes and the browser goes too.
+            command = ["/bin/sh", "-c", _GUARD, "orca-scene", *command]
+        self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         port_file, deadline = self._home / "DevToolsActivePort", time.monotonic() + 30
         while not (port_file.is_file() and port_file.read_text().count("\n")):
             if self._process.poll() is not None:
@@ -196,6 +204,15 @@ class ScenePage:
     def prints(self, first: int, last: int, fps: float) -> list[str]:
         return self.evaluate(f"__orca.prints({first},{last},{fps!r})", 120)
 
+    def fresh(self) -> None:
+        """Forget how earlier frames were painted.
+
+        A browser keeps the text it painted before and moves it along, which can sit
+        half a pixel off. Starting every scene fresh gives the same pixels each time.
+        """
+        self.evaluate("(()=>{const e=document.documentElement,d=e.style.display;e.style.display='none';e.offsetHeight;"
+                      "e.style.display=d;return e.offsetHeight})()")
+
     def draw(self, seconds: float, *, quality: int = 95, scale: float = 1.0, kind: str = "jpeg",
              region: tuple[int, int, int, int] | None = None) -> bytes:
         """The picture at one moment, as compressed image bytes."""
@@ -213,7 +230,11 @@ class ScenePage:
             if self._socket is not None:
                 self._link.__exit__(None, None, None)
         if self._process is not None:
-            self._process.terminate()
+            if os.name == "posix":
+                with suppress(OSError):
+                    self._process.stdin.close()
+            else:
+                self._process.terminate()
             try:
                 self._process.wait(5)
             except subprocess.TimeoutExpired:

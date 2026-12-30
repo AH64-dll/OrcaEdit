@@ -11,7 +11,6 @@ import hashlib
 import io
 import json
 import os
-import queue
 import subprocess
 import threading
 import time
@@ -24,7 +23,7 @@ from typing import Any
 from open_edit.kernel import progress
 from open_edit.render.scene_page import HELPER, SceneError, ScenePage, find_chrome
 
-VERSION = "scene-1"
+VERSION = "scene-2"
 PIECE = 60  # frames
 _COLOUR = ("scale=in_color_matrix=bt601:in_range=pc:out_color_matrix=bt709:out_range=tv"
            ":flags=accurate_rnd+full_chroma_int+bicubic,format=yuv420p")
@@ -93,24 +92,35 @@ class _Encoder:
 
 
 def _same_picture(piece: Path, frame: int, fps: Fraction, fresh: bytes) -> bool:
-    """Compare a stored frame with a new drawing, ignoring compression noise."""
+    """Compare a stored frame with a new drawing.
+
+    Two browsers may place moving text half a pixel apart, and compression adds
+    grain. Neither is a change, so a pixel may match any neighbour in the stored
+    frame, and what is left must stand out over a whole small area.
+    """
     import numpy as np
     from PIL import Image
 
-    drawing = Image.open(io.BytesIO(fresh)).convert("RGB")
-    # At half size or less, the video's coarser colour grid no longer makes a difference.
-    width, height = (min(most, side // 2) // 10 * 10 for most, side in zip((320, 320), drawing.size, strict=True))
-    if width < 10 or height < 10:
-        return True
+    drawn = np.asarray(Image.open(io.BytesIO(fresh)).convert("RGB")).astype(np.int16)
+    height, width = drawn.shape[:2]
     raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(piece), "-vf",
-                          f"select=eq(n\\,{frame}),scale={width}:{height}:flags=area+accurate_rnd+full_chroma_int:in_color_matrix=bt709,format=rgb24",
+                          f"select=eq(n\\,{frame}),scale=in_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=rgb24",
                           "-frames:v", "1", "-f", "rawvideo", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60).stdout
     if len(raw) != width * height * 3:
         return False
-    stored = np.frombuffer(raw, np.uint8).reshape(height, width, 3).astype(int)
-    drawn = np.asarray(drawing.resize((width, height), Image.Resampling.BOX)).astype(int)
-    blocks = np.abs(stored - drawn).reshape(height // 10, 10, width // 10, 10, 3).mean(axis=(1, 3))
-    return bool(blocks.max() < 4)
+    stored = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
+    low = high = stored
+    for axis in (0, 1):
+        ahead, behind = np.roll(low, 1, axis), np.roll(low, -1, axis)
+        low = np.minimum(np.minimum(low, ahead), behind)
+        ahead, behind = np.roll(high, 1, axis), np.roll(high, -1, axis)
+        high = np.maximum(np.maximum(high, ahead), behind)
+    left = np.maximum(np.maximum(low - drawn, drawn - high), 0)
+
+    by = max(8, round(min(width, height) / 60))
+    rows, columns = height // by, width // by
+    areas = left[:rows * by, :columns * by].reshape(rows, by, columns, by, 3).mean(axis=(1, 3))
+    return areas.size == 0 or bool(areas.max() < 5)
 
 
 def _join(pieces: list[Path], frames: list[int], fps: Fraction, target: Path) -> None:
@@ -192,12 +202,43 @@ def build_scene(project_path: str | Path, scene: str | Path, *, fps: Fraction | 
             hashes[address] = digest
 
         cuts = scene_cuts(info, fps, scene.stem)
-        tasks: queue.Queue = queue.Queue()
+        tasks: list[tuple[int, int, int]] = []
         results: dict[tuple[int, int], Path] = {}
         total = cuts[-1]["last"]
         for number, cut in enumerate(cuts):
             for a in range(cut["first"], cut["last"], PIECE):
-                tasks.put((number, a, min(a + PIECE, cut["last"])))
+                tasks.append((number, a, min(a + PIECE, cut["last"])))
+        waiting = set(range(len(tasks)))
+
+        def take(last: int | None) -> int | None:
+            """The next piece for a browser: go on where it is, else open the longest new scene, else share a long rest.
+
+            One browser draws a scene from start to end where possible, so its text never shifts at a seam.
+            """
+            with lock:
+                if not waiting:
+                    return None
+                if last is not None and last + 1 in waiting and tasks[last + 1][0] == tasks[last][0]:
+                    chosen = last + 1
+                else:
+                    untouched = [i for i in waiting if i == 0 or tasks[i - 1][0] != tasks[i][0]]
+                    if untouched:
+                        chosen = max(untouched, key=lambda i: (cuts[tasks[i][0]]["last"] - cuts[tasks[i][0]]["first"], -i))
+                    else:
+                        runs, start = [], None
+                        for i in range(len(tasks) + 1):
+                            joined = i in waiting and (start is None or tasks[i][0] == tasks[start][0])
+                            if start is not None and not joined:
+                                runs.append((i - start, start))
+                                start = None
+                            if i in waiting and start is None:
+                                start = i
+                        length, first = max(runs)
+                        if length < 4:
+                            return None  # its browser is nearly done
+                        chosen = first + length // 2
+                waiting.discard(chosen)
+                return chosen
         count = {"done": 0, "drawn": 0, "notes": set()}
         checked: set[int] = set()
 
@@ -235,11 +276,9 @@ def build_scene(project_path: str | Path, scene: str | Path, *, fps: Fraction | 
                     with lock:
                         pages.append(page)
                 page.learn(hashes)
-                while not stop.is_set():
-                    try:
-                        number, a, b = tasks.get_nowait()
-                    except queue.Empty:
-                        return
+                index = drawn = None
+                while not stop.is_set() and (index := take(index)) is not None:
+                    number, a, b = tasks[index]
                     prints = page.prints(a, b, float(fps))
                     piece = cache / f"{_hash(settings + '|'.join(prints))[:32]}.mp4"
                     usable = piece.is_file()
@@ -259,7 +298,10 @@ def build_scene(project_path: str | Path, scene: str | Path, *, fps: Fraction | 
                             count["done"] += b - a
                             tell()
                     else:
+                        if drawn is None or drawn + 1 != index or tasks[drawn][0] != number:
+                            page.fresh()
                         draw(page, prints, a, piece)
+                        drawn = index
                     results[number, a] = piece
                 hidden = page.evaluate("__orca.unreadable||''")
                 if hidden == "video":
@@ -268,7 +310,7 @@ def build_scene(project_path: str | Path, scene: str | Path, *, fps: Fraction | 
                 stop.set()
                 failures.append(exc)
 
-        workers = worker_count(tasks.qsize())
+        workers = worker_count(len(tasks))
         threads = [threading.Thread(target=work, args=(first_page if i == 0 else None,), daemon=True) for i in range(workers)]
         for thread in threads:
             thread.start()
@@ -293,6 +335,8 @@ def build_scene(project_path: str | Path, scene: str | Path, *, fps: Fraction | 
     result = {"scene": str(scene), "duration_sec": float(total / fps), "frames": total, "fps": float(fps), "cues": info["cues"],
               "scenes": len(cuts), "notes": sorted({*info.get("notes", []), *count["notes"]})}
     _write(manifest_path, {"files": stamps, "clips": clips, "result": result})
+    if count["drawn"]:
+        clean_cache(project_path)
     return {**result, "clips": clips, "drawn_frames": count["drawn"], "elapsed_sec": round(time.monotonic() - started, 2)}
 
 

@@ -57,7 +57,8 @@ async def _main(project: Path, job_id: str) -> int:
     try:
         result = await task
     except asyncio.CancelledError:
-        jobs.write(project, job_id, status="cancelled", error="cancelled by user")
+        # cancel() records its own answer before it stops this process, and that one stays.
+        jobs.write(project, job_id, status="failed", error=jobs.INTERRUPTED)
         return 1
     except Exception as exc:
         traceback.print_exc()

@@ -9,6 +9,9 @@ from typing import Any
 from open_edit.kernel import jobs, progress
 
 
+SHORT = 25
+
+
 def _plain(seconds: float) -> str:
     return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
 
@@ -48,9 +51,12 @@ def status(project_path: str | Path) -> dict[str, Any]:
     timeline = derive_timeline(load_project(project))
     revision, graph_hash, _valid = DEFAULT_RENDER_JOB_SERVICE._graph_fingerprint(project)
     store = AssetStore(project / ".open_edit" / "assets")
-    missing, tracks = [], []
+    missing, tracks, clips = [], [], []
     for track in timeline.tracks:
         for clip in track.clips:
+            clips.append({"clip_id": clip.clip_id, "track_id": track.track_id, "name": clip.label or clip.clip_id,
+                          "start_sec": round(clip.position_sec, 3), "end_sec": round(clip.position_sec + clip.out_point_sec - clip.in_point_sec, 3),
+                          **({"effects": [e.effect_type for e in clip.effects]} if clip.effects else {})})
             if clip.asset_hash and not clip.document_id:
                 path = store.path(clip.asset_hash)
                 if path is None or not path.is_file():
@@ -60,6 +66,8 @@ def status(project_path: str | Path) -> dict[str, Any]:
                           + (", hidden" if track.hidden else "") + (", muted" if track.muted else "") + ")")
     out: dict[str, Any] = {"status": "ok", "ok": True, "project": str(project), "revision": revision,
                            "duration_sec": round(timeline.duration_sec, 3), "duration": _plain(timeline.duration_sec), "tracks": tracks}
+    if len(clips) <= SHORT:
+        out["clips"] = clips  # enough to edit one without another question
     if missing:
         out["missing_media"] = missing[:20]
     working = running_jobs(project)

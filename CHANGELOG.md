@@ -1,0 +1,48 @@
+# Changelog
+
+## 1.6.0+orca.rune.5
+
+This version is about working with Orca through an agent (MCP). The desktop
+editor, project format and review-first connections work as before.
+
+### New
+
+- **`make_video`**: describe a whole video once (picture, voice, music, sounds). Orca draws the
+  animated scenes that changed, updates the timeline as one undo step, exports, checks and writes
+  the file. Calling it again repeats only the work that is needed. `draft=true` makes a quick
+  half-size copy.
+- **`look`**: pictures inside the tool answer, from an animated page, a media file, the timeline
+  or the last export. With `sound=true` it adds the sound level.
+- **`status`**: what the project holds, what is running with percent and time left, and the next step.
+- **Animated HTML scenes** are a normal picture source. Only scenes that look different are drawn again.
+- **`open_edit do <tool> name=value …`** calls any tool from a terminal or a script.
+- `trigger_render` accepts `output_path` and `wait_sec`; `get_render_job` accepts `wait_sec`.
+- `add_clip` accepts a file `path`, `gain_db` and `label`, fills in the length, and finds a free sound track.
+
+### Faster
+
+- A picture that is not changed on the timeline is copied instead of encoded again. Only the sound is mixed.
+- The picture check reads the film in parallel, and the loudness check uses one pass.
+- Files that were already imported are not read again.
+- Direct connections no longer start preview copies of every import in the background.
+  Set `OPEN_EDIT_SOURCE_PROXY_AUTO=1` to bring them back.
+
+### Fixed
+
+- Child programs could read the MCP connection's input, so a session stopped answering while a
+  preview copy was made.
+- BT.601 pictures were labelled BT.709 without converting them, which shifted reds and greens on export.
+- Exports, scene drawing and `make_video` run in their own process and finish if the connection closes.
+  Work that a restart interrupts is reported as interrupted, and finished parts are kept.
+- Checks now say where a problem is and how to fix it, and do not blame the edit for a still moment
+  that is already in the source film.
+- `describe` gives real parameters and examples for every operation, and suggests the right name for a typo.
+- Error messages say what was wrong with which argument.
+
+### Known limits
+
+- BT.601 films and still pictures that need the MLT compositor (for example with an MLT-only effect)
+  still show a small colour shift.
+- Fingerprints cannot see inside `<canvas>` or `<video>`; scenes that use them are drawn again when any
+  file of the page changes.
+- When only part of one scene changes, text at the join can sit half a pixel off.

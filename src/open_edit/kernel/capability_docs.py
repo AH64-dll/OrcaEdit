@@ -74,9 +74,10 @@ DOCS: dict[str, dict[str, Any]] = {
                        "examples": [{"clip_id": "<clip>", "gain_db": -6}], "good_to_know": "Adds to an earlier gain on the same clip."},
     "add_marker": {"params": {"t_start": "required", "t_end": "optional", "text": "note"}, "examples": [{"t_start": 12, "text": "fix this cut"}]},
     "apply_studio_changes": {
-        "params": {"expected_revision": "required; status gives it", "ops": "up to 1000 timeline operations", "changes": "studio objects such as captions", "label": "name of the undo step"},
+        "params": {"expected_revision": "required; status gives it", "ops": "up to 1000 timeline operations", "changes": "studio objects: [{kind: caption | document | annotation, object_id, data}], data null removes", "label": "name of the undo step"},
         "examples": [{"expected_revision": 7, "label": "Move title", "ops": [{"kind": "move_clip", "clip_id": "<clip>", "new_track_id": "v1", "new_position_sec": 4},
-                                                                             {"kind": "set_audio_gain", "clip_id": "<clip>", "gain_db": -3}]}],
+                                                                             {"kind": "set_audio_gain", "clip_id": "<clip>", "gain_db": -3},
+                                                                             {"kind": "set_caption", "caption_id": "title", "cue": {"text": "Hello", "start_sec": 1, "end_sec": 4}}]}],
         "good_to_know": "describe(name='ops') lists every operation with its fields; describe(name='effects') lists the effects."},
     "undo": {"params": {"expected_revision": "required; status gives it"}, "examples": [{"expected_revision": 7}]},
     "redo": {"params": {"expected_revision": "required; status gives it"}, "examples": [{"expected_revision": 7}]},
@@ -87,15 +88,28 @@ DOCS: dict[str, dict[str, Any]] = {
 }
 
 
-def _type(schema: dict[str, Any]) -> str:
+# Kinds that exist in history but are written as studio objects in ``changes``.
+_AS_OBJECTS = {"set_graphics_source": "document", "remove_graphics_source": "document", "set_object_track": "object_track", "remove_object_track": "object_track"}
+
+
+def _type(schema: dict[str, Any], defs: dict[str, Any] | None = None, depth: int = 0) -> str:
+    """One readable line for a field; objects show their own fields, ``?`` marks the ones you may leave out."""
+    defs = defs or {}
+    if "$ref" in schema:
+        schema = defs.get(schema["$ref"].rsplit("/", 1)[-1], {})
+    if len(schema.get("allOf", [])) == 1:
+        return _type(schema["allOf"][0], defs, depth)
+    if schema.get("properties") and depth < 3:
+        needed = schema.get("required", [])
+        return "{" + ", ".join(f"{k}{'' if k in needed else '?'}: {_type(v, defs, depth + 1)}" for k, v in schema["properties"].items()) + "}"
     if "const" in schema:
         return repr(schema["const"])
     if "enum" in schema:
         return " | ".join(map(str, schema["enum"]))
     if "anyOf" in schema:
-        return " or ".join(_type(s) for s in schema["anyOf"])
+        return " or ".join(_type(s, defs, depth) for s in schema["anyOf"])
     if schema.get("type") == "array":
-        return f"list of {_type(schema.get('items', {}))}"
+        return f"list of {_type(schema.get('items', {}), defs, depth)}"
     return {"number": "number", "integer": "whole number", "string": "text", "boolean": "true/false", "object": "object", "null": "nothing"}.get(schema.get("type", ""), "object")
 
 
@@ -108,7 +122,7 @@ def _fields(model) -> dict[str, str]:
         if name in skip:
             continue
         default = field.get("default")
-        out[name] = _type(field) + (", required" if name in needed else f", default {default!r}" if default not in (None, "", {}, []) else ", optional")
+        out[name] = _type(field, schema.get("$defs")) + (", required" if name in needed else f", default {default!r}" if default not in (None, "", {}, []) else ", optional")
     return out
 
 
@@ -119,7 +133,7 @@ def operations() -> dict[str, dict[str, str]]:
     for value in vars(types).values():
         if isinstance(value, type) and issubclass(value, types.Operation) and value is not types.Operation and "kind" in value.model_fields:
             kind = value.model_fields["kind"].default
-            if isinstance(kind, str):
+            if isinstance(kind, str) and kind not in _AS_OBJECTS:
                 found[kind] = _fields(value)
     return found
 
@@ -145,6 +159,9 @@ def lookup(name: str) -> dict[str, Any] | None:
     if name in kinds:
         return {"status": "ok", "name": name, "documentation": "Timeline operation for apply_studio_changes: put it in ops with this kind.", "parameters": kinds[name],
                 "examples": [{"expected_revision": 7, "ops": [{"kind": name, **{f: f"<{f}>" for f, d in kinds[name].items() if d.endswith("required")}}]}]}
+    if name in _AS_OBJECTS:
+        return {"status": "ok", "name": name, "documentation": f"Not an operation you send. Put {{kind: '{_AS_OBJECTS[name]}', object_id, data}} in the changes of apply_studio_changes; "
+                "data null removes it. For graphics use commit_graphics, for tracking the object tracking operations."}
     known = effects()
     if name in known:
         return {"status": "ok", "name": name, "documentation": "Effect for the add_effect operation.", "effect": known[name],
@@ -153,4 +170,4 @@ def lookup(name: str) -> dict[str, Any] | None:
 
 
 def names() -> set[str]:
-    return set(DOCS) | {"ops", "effects", "ir"} | set(operations()) | set(effects())
+    return set(DOCS) | {"ops", "effects", "ir"} | set(_AS_OBJECTS) | set(operations()) | set(effects())

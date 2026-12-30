@@ -109,6 +109,22 @@ def test_clips_placed_by_hand_are_left_alone(project: Path):
 
 
 @needs_ffmpeg
+def test_the_documented_batch_edit_works_as_written(project: Path):
+    film(project / "a.mp4", 2, size="320x180")
+    sync_timeline(project, {"picture": "a.mp4"})
+    state = call(project, "status")
+    clip = state["clips"][0]
+    assert (clip["name"], clip["start_sec"], clip["end_sec"]) == ("a.mp4", 0, 2)
+    example = describe_capability("apply_studio_changes")["examples"][0]
+    assert "changes" not in example
+    params = {"expected_revision": state["revision"], "ops": [
+        {"kind": "add_effect", "target_kind": "clip", "target_id": clip["clip_id"], "effect_type": "brightness", "params": {"value": 0.4}},
+        {"kind": "set_caption", "caption_id": "c1", "cue": {"text": "Hello", "start_sec": 0.2, "end_sec": 1.5}}]}
+    assert call(project, "edit_project", operation="apply_studio_changes", params=params)["status"] == "ok"
+    assert call(project, "status")["clips"][0]["effects"] == ["brightness"]
+
+
+@needs_ffmpeg
 @pytest.mark.parametrize("extension", ["jpg", "png"])
 def test_a_still_picture_can_be_shown_for_any_length(project: Path, extension: str):
     ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=320x180:d=0.04", "-frames:v", "1", str(project / f"p.{extension}"))
@@ -296,7 +312,9 @@ def test_work_goes_on_after_the_caller_is_gone(project: Path):
 def test_a_dead_worker_is_reported_and_a_running_one_can_be_stopped(project: Path):
     jobs.write(project, "make-dead", kind="make", args={}, status="running", created=time.time() - 60, pid=2**22 + 12345)
     assert jobs.read(project, "make-dead")["status"] == "failed"
-    sleeper = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    jobs.write(project, "make-other", kind="make", args={}, status="running", created=time.time() - 60, pid=os.getpid())
+    assert jobs.read(project, "make-other")["status"] == "failed", "another program with the same number is not the job"
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "make-live"], start_new_session=True)
     try:
         jobs.write(project, "make-live", kind="make", args={}, status="running", created=time.time(), pid=sleeper.pid)
         stopped = call(project, "cancel_render_job", job_id="make-live")
@@ -304,6 +322,20 @@ def test_a_dead_worker_is_reported_and_a_running_one_can_be_stopped(project: Pat
     finally:
         if sleeper.poll() is None:
             sleeper.kill()
+
+
+@needs_engine
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX signals")
+def test_a_shutdown_is_not_reported_as_cancelled_by_the_user(project: Path):
+    film(project / "a.mp4", 3)
+    job_id = jobs.start(project, "make", {"spec": {"picture": "a.mp4"}, "output": "x.mp4"})
+    deadline = time.monotonic() + 20
+    while not (now := jobs.read(project, job_id)).get("pid") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    os.kill(now["pid"], 15)
+    ended = jobs.wait(project, job_id, 20)
+    assert ended["status"] == "failed" and "interrupted" in ended["error"]
+    assert "interrupted" in call(project, "status")["last_failure"]["error"]
 
 
 def test_child_programs_cannot_read_or_write_the_connection():
@@ -323,6 +355,8 @@ def test_everything_listed_can_be_explained():
         answer = describe_capability(name)
         assert answer["status"] == "ok" and (answer.get("documentation") or answer.get("parameters") is not None), name
     assert "new_position_sec" in describe_capability("move_clip")["parameters"]
+    cue = describe_capability("set_caption")["parameters"]["cue"]
+    assert "text: text" in cue and "start_sec: number" in cue and "style?: {" in cue, "a nested object must show its fields"
     assert "make_video" in describe_capability("make_vidoe")["error"]
 
 

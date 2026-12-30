@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "open-edit"
-version = "1.5.0+orca.rune.4"
+version = "1.6.0+orca.rune.5"
 description = "Orca native desktop editing engine and MCP server"
 requires-python = ">=3.11.8"
 license = "MIT AND MPL-2.0 AND OFL-1.1 AND CC0-1.0"

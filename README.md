@@ -20,6 +20,18 @@ Open **Guide & review** in Aero or **Agent** in Minimal. Copy the Codex TOML, Op
 
 **Mark for AI** saves a timestamped instruction. In Aero, **Skills & project memory** opens persistent project guidance. Minimal has a **Guide** tab. The agent can read the brief, notes, media samples and history, then propose a labeled change. Review the operations and approve or reject them in Orca. A stale proposal needs a new review against the current revision. This connection cannot run scripts, render or apply edits on its own. Only connect hosts you trust with the project media and notes.
 
+### Trusted local agents
+
+`open_edit mcp` without the review profile is a direct connection for an agent you run yourself. Three tools cover most work: `make_video` builds, exports and checks a whole video from one description, `look` returns pictures of a page, a file, the timeline or the export, and `status` says what is running and what comes next. The other tools make single edits. The same tools work in a terminal:
+
+```bash
+open_edit do look source=scene.html
+open_edit do make_video spec_path=video.json output=video.mp4
+open_edit do status
+```
+
+`open_edit do query_project query=describe 'params={"name":"make_video"}'` prints the whole format with examples. An animated scene is an HTML page that defines `window.DURATION` and `window.seek = t => …`; Chrome or Chromium must be installed to draw it. See [CHANGELOG.md](CHANGELOG.md) for what is new.
+
 ## Linux x86-64 setup
 
 The prepared local checkout is ready to launch. For a fresh extraction, install `uv`, FFmpeg with libx264, FFprobe, MLT 7 with `melt`, and GStreamer with H.264/AAC playback support. Use a graphical session with a working file chooser. The prebuilt executable requires glibc 2.43 or newer. From the extracted folder, run:

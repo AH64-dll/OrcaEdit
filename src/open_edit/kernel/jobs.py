@@ -19,6 +19,7 @@ from typing import Any
 from open_edit.kernel import progress
 
 DONE = frozenset({"succeeded", "failed", "cancelled"})
+INTERRUPTED = "The work was interrupted, for example by a restart of the computer. Run it again; finished parts are kept."
 
 
 def _folder(project_path: Path) -> Path:
@@ -85,8 +86,11 @@ def _alive(job_id: str, pid: int | None, created: float) -> bool:
         return False
     except PermissionError:
         return True
-    with contextlib.suppress(OSError, IndexError):  # finished, but not collected by its parent yet
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    with contextlib.suppress(OSError, IndexError):
+        if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            return False  # finished, but not collected by its parent yet
+        words = Path(f"/proc/{pid}/cmdline").read_bytes()  # empty for a moment while it starts
+        return not words or job_id.encode() in words  # after a restart, another program can have the same number
     return True
 
 
@@ -104,7 +108,7 @@ def read(project_path: Path, job_id: str) -> dict[str, Any] | None:
             tail = ""
             with contextlib.suppress(OSError):
                 tail = (_folder(project_path) / f"{job_id}.log").read_text(encoding="utf-8", errors="replace")[-600:].strip()
-            data = write(project_path, job_id, status="failed", error="The worker stopped unexpectedly. Run it again; finished parts are kept."
+            data = write(project_path, job_id, status="failed", error=INTERRUPTED
                          + (f" Last output: {tail}" if tail else ""))
     if data["status"] not in DONE:
         now = progress.read(project_path, job_id)

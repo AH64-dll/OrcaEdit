@@ -188,7 +188,7 @@ def get_studio(project_path: str | Path, *, kind: str | None = None,
     return {'status': 'ok', **result, 'objects': objects}
 
 
-def commit_studio(project_path: str | Path, *, expected_revision: int, changes: list[dict],
+def commit_studio(project_path: str | Path, *, expected_revision: int, changes: list[dict] | None = None,
                   ops: list[dict] | None = None, author: str = 'user',
                   request_id: str | None = None, label: str | None = None,
                   _status_changes: dict | None = None, _reverted_targets: list[str] | None = None,
@@ -196,7 +196,7 @@ def commit_studio(project_path: str | Path, *, expected_revision: int, changes: 
     """Commit one reversible editing action.
 
     params={expected_revision, changes:[{kind,object_id,data}], ops:[], label?,request_id?}.
-    An empty changes list is valid for timeline-only edits. Ops are literal IR
+    Leave changes out for timeline-only edits. Ops are literal IR
     objects with kind and author='ai'; query describe(name='ir') lists the API.
     Graphics: kind='document', data={source:literal JSX,clip_id,track_id,
     duration_sec,fps,label?}. Captions: kind='caption', data={text,start_sec,end_sec}.
@@ -206,6 +206,7 @@ def commit_studio(project_path: str | Path, *, expected_revision: int, changes: 
     the previous project. Updating a document retains its clip identity.
     """
     project_path=Path(project_path)
+    changes = changes or []
     from pydantic import TypeAdapter
 
     from open_edit.ir.types import (
@@ -226,9 +227,21 @@ def commit_studio(project_path: str | Path, *, expected_revision: int, changes: 
     actual = store.graph_revision()
     if actual != expected_revision:
         raise GraphRevisionConflict(expected_revision, actual)
-    prepared = _prepare_changes(changes, project_path)
     if ops is not None and (not isinstance(ops, list) or len(ops) > _max_ops):
         raise ValueError(f'An editing batch supports at most {_max_ops} operations')
+    # Captions live as objects, so their history stays whole. Accept the operation form too.
+    if any(isinstance(op, dict) and op.get('kind') in ('set_caption', 'remove_caption') for op in ops or []):
+        captions, others = [], []
+        for op in ops or []:
+            if isinstance(op, dict) and op.get('kind') in ('set_caption', 'remove_caption'):
+                wanted = {'kind', 'caption_id', *(['cue'] if op['kind'] == 'set_caption' else [])}
+                if op.keys() - wanted - {'author'} or wanted - op.keys():
+                    raise ValueError(f"{op['kind']} needs exactly these fields: {', '.join(sorted(wanted - {'kind'}))}")
+                captions.append({'kind': 'caption', 'object_id': op['caption_id'], 'data': op.get('cue')})
+            else:
+                others.append(op)
+        changes, ops = [*changes, *captions], others
+    prepared = _prepare_changes(changes, project_path)
     adapter = TypeAdapter(OperationUnion)
     operations = []
     before = {(o['kind'], o['object_id']): o['data'] for o in store.studio_snapshot()['objects']}
