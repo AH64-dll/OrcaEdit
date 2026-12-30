@@ -1,0 +1,157 @@
+"""Long work in its own process, so it finishes even if the connection closes.
+
+A job is one small file in ``.open_edit/jobs``. Any process can start one, ask
+how far it is, wait a while, or stop it. Nothing has to stay connected.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from open_edit.kernel import progress
+
+DONE = frozenset({"succeeded", "failed", "cancelled"})
+
+
+def _folder(project_path: Path) -> Path:
+    return Path(project_path) / ".open_edit" / "jobs"
+
+
+def _file(project_path: Path, job_id: str) -> Path:
+    if not job_id.replace("-", "").isalnum():
+        raise ValueError(f"not a job id: {job_id!r}")
+    return _folder(project_path) / f"{job_id}.json"
+
+
+def write(project_path: Path, job_id: str, /, **changes: Any) -> dict[str, Any]:
+    path = _file(project_path, job_id)
+    data: dict[str, Any] = {"job_id": job_id}
+    with contextlib.suppress(OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("status") in DONE and changes.get("status") != data["status"]:
+        return data  # a finished job never changes its result
+    data.update(changes, updated=time.time())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(f".{os.getpid()}.tmp")
+    pending.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
+    os.replace(pending, path)
+    return data
+
+
+def start(project_path: Path, kind: str, args: dict[str, Any]) -> str:
+    """Start a job and return at once. ``kind`` is ``make`` or ``render``."""
+    project_path = Path(project_path).resolve()
+    job_id = f"{kind}-{uuid.uuid4().hex[:12]}"
+    write(project_path, job_id, kind=kind, args=args, status="queued", created=time.time())
+    options: dict[str, Any] = {}
+    if os.name == "posix":
+        options["start_new_session"] = True
+    else:
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    with (_folder(project_path) / f"{job_id}.log").open("wb") as log:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-m", "open_edit.kernel.job_worker", str(project_path), job_id],
+            cwd=project_path, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
+            env={**os.environ, progress.ENV: str(progress.progress_file(project_path, job_id))}, **options)
+    _CHILDREN[job_id] = process
+    return job_id
+
+
+_CHILDREN: dict[str, subprocess.Popen] = {}  # so finished children are collected, not left as zombies
+
+
+def _alive(job_id: str, pid: int | None, created: float) -> bool:
+    child = _CHILDREN.get(job_id)
+    if child is not None:
+        if child.poll() is None:
+            return True
+        _CHILDREN.pop(job_id, None)
+        return False
+    if not pid:
+        return time.time() - created < 30  # just started by another process
+    if os.name != "posix":
+        return True  # Windows gives no cheap answer; the worker records its own failures
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    with contextlib.suppress(OSError, IndexError):  # finished, but not collected by its parent yet
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    return True
+
+
+def read(project_path: Path, job_id: str) -> dict[str, Any] | None:
+    """The job as it is now, including its progress."""
+    try:
+        data = json.loads(_file(project_path, job_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if data["status"] not in DONE and not _alive(job_id, data.get("pid"), data["created"]):
+        time.sleep(0.05)
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(_file(project_path, job_id).read_text(encoding="utf-8"))
+        if data["status"] not in DONE:
+            tail = ""
+            with contextlib.suppress(OSError):
+                tail = (_folder(project_path) / f"{job_id}.log").read_text(encoding="utf-8", errors="replace")[-600:].strip()
+            data = write(project_path, job_id, status="failed", error="The worker stopped unexpectedly. Run it again; finished parts are kept."
+                         + (f" Last output: {tail}" if tail else ""))
+    if data["status"] not in DONE:
+        now = progress.read(project_path, job_id)
+        inner = data.get("render_job_id")
+        if inner:
+            now = progress.read(project_path, inner) or now
+        if now:
+            data["progress"] = {k: v for k, v in now.items() if not k.startswith("_")}
+    return data
+
+
+def wait(project_path: Path, job_id: str, seconds: float) -> dict[str, Any] | None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        data = read(project_path, job_id)
+        if data is None or data["status"] in DONE or time.monotonic() >= deadline:
+            return data
+        time.sleep(0.1)
+
+
+def cancel(project_path: Path, job_id: str) -> dict[str, Any] | None:
+    data = read(project_path, job_id)
+    if data is None or data["status"] in DONE:
+        return data
+    pid = data.get("pid") or (_CHILDREN[job_id].pid if job_id in _CHILDREN else None)
+    data = write(project_path, job_id, status="cancelled", error="cancelled by user")
+    if pid:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if os.name == "posix":
+                os.killpg(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 8
+                while _alive(job_id, pid, 0) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if _alive(job_id, pid, 0):
+                    os.killpg(pid, signal.SIGKILL)
+            else:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    return data
+
+
+def recent(project_path: Path, limit: int = 5) -> list[dict[str, Any]]:
+    """Newest first. Older records than the last 50 are removed."""
+    files = sorted(_folder(project_path).glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True) if _folder(project_path).is_dir() else []
+    for old in files[50:]:
+        with contextlib.suppress(OSError):
+            if json.loads(old.read_text(encoding="utf-8")).get("status") in DONE:
+                old.unlink()
+                old.with_suffix(".log").unlink(missing_ok=True)
+    found = [read(project_path, p.stem) for p in files[:limit]]
+    return [j for j in found if j]

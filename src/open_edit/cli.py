@@ -412,6 +412,7 @@ def cmd_render(args: argparse.Namespace) -> int:
                 result.output_path, project_dir / "thumbs",
                 target_duration_s=result.duration_sec, mode=args.mode,
                 source_baseline=diagnostics.get("source_baseline"),
+                known_picture=diagnostics.get("picture_scan"),
                 policy=qc_policy,
             )
             if qc_policy.mode == "skip":
@@ -665,6 +666,54 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return mcp_main(argv)
 
 
+def cmd_do(args: argparse.Namespace) -> int:
+    """Call any agent tool from a terminal or a script and print its JSON answer."""
+    import asyncio
+
+    from open_edit.kernel.status import running_jobs
+    from open_edit.mcp.adapters import dispatch_mcp_tool
+
+    values: dict = {}
+    for item in args.arguments:
+        if item.startswith("{"):
+            values.update(json.loads(item))
+            continue
+        key, found, raw = item.partition("=")
+        if not found:
+            print(f"error: write arguments as name=value or one JSON object, not {item!r}", file=sys.stderr)
+            return 2
+        try:
+            values[key] = json.loads(raw)
+        except ValueError:
+            values[key] = raw
+    project = Path(args.project).expanduser().resolve()
+    if not project.is_dir():
+        print(f"error: folder not found: {project}", file=sys.stderr)
+        return 2
+    os.environ.setdefault("OPEN_EDIT_SOURCE_PROXY_AUTO", "0")
+    if args.tool in ("make_video", "get_render_job"):
+        values.setdefault("wait_sec", 3600)
+    elif args.tool == "trigger_render" and "wait" not in values:
+        values.setdefault("wait_sec", 3600)
+
+    async def call() -> dict:
+        task = asyncio.create_task(dispatch_mcp_tool(args.tool, values, project))
+        shown = False
+        while not (await asyncio.wait({task}, timeout=1))[0]:
+            for job in (await asyncio.to_thread(running_jobs, project))[:1] if sys.stderr.isatty() else ():
+                percent = f" {job['percent']:.0f}%" if job.get("percent") is not None else ""
+                left = f", {job['left_sec']} s left" if job.get("left_sec") else ""
+                print(f"\r\033[K{job.get('stage', 'working')}{percent}{left}", end="", file=sys.stderr, flush=True)
+                shown = True
+        if shown:
+            print("\r\033[K", end="", file=sys.stderr)
+        return await task
+
+    result = asyncio.run(call())
+    print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    return 1 if result.get("ok") is False or result.get("status") == "error" else 0
+
+
 def _version() -> str:
     try:
         return metadata.version("open_edit")
@@ -829,6 +878,14 @@ def main(argv: list[str] | None = None) -> int:
     p_notes_dismiss.set_defaults(func=cmd_notes_dismiss)
 
     p_notes.set_defaults(func=cmd_notes)
+
+    p_do = sub.add_parser("do", help="Call one agent tool, for example: open_edit do look source=scene.html",
+                          description="Tools: make_video, look, status, query_project, edit_project, run_script, trigger_render, "
+                                      "get_render_job, cancel_render_job. Arguments are name=value pairs or one JSON object.")
+    p_do.add_argument("tool")
+    p_do.add_argument("arguments", nargs="*")
+    p_do.add_argument("--project", default=".", help="Project folder (default: this folder)")
+    p_do.set_defaults(func=cmd_do)
 
     p_mcp = sub.add_parser(
         "mcp",

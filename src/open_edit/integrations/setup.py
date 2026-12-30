@@ -25,7 +25,7 @@ def install(feature: str) -> None:
                     command += ['--chromium']
             elif not chromium_available():
                 command += ['--chromium']
-        subprocess.run(command, check=True, timeout=3600)
+        subprocess.run(command, stdin=subprocess.DEVNULL, check=True, timeout=3600)
         return
     directory = Path(__file__).parent / ('remotion' if feature == 'legacy-remotion' else 'hyperframes')
     if feature not in ('html', 'legacy-remotion'):
@@ -33,5 +33,5 @@ def install(feature: str) -> None:
     npm = shutil.which('npm')
     if not npm:
         raise RuntimeError('Install Node.js 24 and npm before setting up graphics.')
-    subprocess.run([npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], cwd=directory,
+    subprocess.run([npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], stdin=subprocess.DEVNULL, cwd=directory,
                    check=True, timeout=300)

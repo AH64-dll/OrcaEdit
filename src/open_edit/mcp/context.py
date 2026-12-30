@@ -13,6 +13,7 @@ def resolve_project_path(
     project: str | Path | None = None,
     *,
     env: dict[str, str] | None = None,
+    allow_new: bool = False,
 ) -> Path:
     """Resolve and validate the project directory for MCP tool dispatch.
 
@@ -21,7 +22,8 @@ def resolve_project_path(
     2. ``OPEN_EDIT_PROJECT`` environment variable.
 
     The path must exist and contain a ``.open_edit/`` directory (initialize
-    with ``open_edit init`` first).
+    with ``open_edit init`` first). ``allow_new`` accepts any existing folder;
+    the first change then creates the project in it.
     """
     environ = env if env is not None else os.environ
     raw = project if project is not None else environ.get("OPEN_EDIT_PROJECT")
@@ -36,7 +38,7 @@ def resolve_project_path(
         raise ProjectPathError(f"project path is not a directory: {path}")
 
     marker = path / ".open_edit"
-    if not marker.is_dir():
+    if not marker.is_dir() and not allow_new:
         raise ProjectPathError(
             f"not an Open Edit project (missing .open_edit/): {path}. "
             f"Run: open_edit init {path}"

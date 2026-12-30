@@ -53,7 +53,7 @@ def materialize_layer(track: Track, duration: float, asset_paths: dict[str, str]
                                  f'display_aspect_num={profile.width}', f'display_aspect_den={profile.height}',
                                  'progressive=1', 'colorspace=709',
                                  f'frame_rate_num={profile.frame_rate_num}', f'frame_rate_den={profile.frame_rate_den}'],
-                                capture_output=True, timeout=max(60, min(3600, duration * 20)), env=env)
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=max(60, min(3600, duration * 20)), env=env)
         if result.returncode or not rendered.is_file():
             raise ValueError('The video layer effect check failed: ' + result.stderr.decode(errors='replace')[-1500:])
         info = probe_file(rendered)

@@ -826,7 +826,7 @@ def _run_pipeline(command: list[str], *, timeout_s: float) -> None:
     if "|" not in command:
         completed = subprocess.run(
             command,
-            capture_output=True,
+            stdin=subprocess.DEVNULL, capture_output=True,
             text=True,
             timeout=timeout_s,
             check=False,
@@ -846,7 +846,7 @@ def _run_pipeline(command: list[str], *, timeout_s: float) -> None:
     # then drain MLT's padding. Otherwise its final flush hits a closed pipe.
     # A file also prevents producer diagnostics from filling a stderr pipe.
     with tempfile.TemporaryFile() as producer_log:
-        producer = subprocess.Popen(producer_cmd, stdout=subprocess.PIPE, stderr=producer_log)
+        producer = subprocess.Popen(producer_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=producer_log)
         assert producer.stdout is not None
         consumer = None
         try:

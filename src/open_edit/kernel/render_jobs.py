@@ -23,6 +23,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
+from open_edit.kernel import progress
+
 JobStatus = Literal[
     "queued", "running", "cancelling", "cancelled", "succeeded", "failed", "orphaned",
 ]
@@ -484,7 +486,7 @@ class RenderJobService:
                 if current is not None and current.status in ("cancelling", "cancelled"):
                     raise asyncio.CancelledError
                 if initial.mode not in ("preview-chunks", "graphics") and not (initial.params or {}).get('export'):
-                    result = await self._attach_qc(result, project_path)
+                    result = await self._attach_qc(result, project_path, job_id)
                 self._update(
                     project_path, job_id, "succeeded",
                     output_path=result["output_path"], result=result,
@@ -510,7 +512,7 @@ class RenderJobService:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _attach_qc(self, result: dict, project_path: Path) -> dict:
+    async def _attach_qc(self, result: dict, project_path: Path, job_id: str = "") -> dict:
         """Run the deterministic QC gate on a finished render and attach the
         report to the job result. QC findings are diagnostic: they never
         flip the job status (the render itself succeeded).
@@ -568,6 +570,7 @@ class RenderJobService:
         out["qc_policy"] = policy.mode
         diagnostics["qc_policy"] = policy.mode
         qc_t0 = time.monotonic()
+        progress.report("checking the result", path=progress.progress_file(project_path, job_id) if job_id else None)
         output_path = result.get("output_path")
         if not isinstance(output_path, str) or not output_path:
             out["qc_report"] = {
@@ -609,6 +612,7 @@ class RenderJobService:
                 mode=out.get("mode"),
                 source_baseline=diagnostics.get("source_baseline"),
                 policy=policy,
+                known_picture=diagnostics.get("picture_scan"),
             )
             if policy.mode == "skip":
                 reason = "deliverable_cache_hit" if cache_hit else "policy_never"
@@ -708,6 +712,7 @@ class RenderJobService:
                 stdout_file = captures.enter_context(tempfile.TemporaryFile())
                 stderr_file = captures.enter_context(tempfile.TemporaryFile())
                 kwargs.update(stdout=stdout_file, stderr=stderr_file)
+            kwargs["env"] = {**os.environ, progress.ENV: str(progress.progress_file(project_path, job_id))}
             if os.name == "posix":
                 kwargs["start_new_session"] = True
             # Shield process creation so cancellation cannot abandon a child
@@ -807,7 +812,7 @@ def public_job(job: RenderJob, *, include_details: bool = True) -> dict:
     qc = data.get("qc_report")
     if isinstance(qc, dict):
         data["qc_report"] = {key: value for key, value in qc.items() if key in {
-            "passed", "complete", "policy", "reason",
+            "passed", "complete", "policy", "reason", "problems", "notes", "sound",
         }}
         data["qc_report"]["failed_checks"] = [
             check for check in qc.get("checks", []) if not check.get("passed")

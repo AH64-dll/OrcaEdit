@@ -173,7 +173,7 @@ def _probe_media(path: str) -> dict:
                 "ffprobe", "-v", "error", "-show_format", "-show_streams",
                 "-of", "json", str(src),
             ],
-            capture_output=True, text=True, check=True, timeout=30,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=30,
         )
     except FileNotFoundError as e:
         raise RuntimeError("FFmpeg/ffprobe is missing from PATH. Please install it.") from e
@@ -220,6 +220,10 @@ def _probe_media(path: str) -> dict:
         media_type = "audio"
     else:
         raise InvalidMediaError("not a recognised media file")
+
+    if media_type == "image":
+        # A JPEG probes as a one-frame video of 0.04 s. A picture has no length of its own.
+        duration_sec, fps = 0.0, None
 
     return {
         "duration_sec": duration_sec,

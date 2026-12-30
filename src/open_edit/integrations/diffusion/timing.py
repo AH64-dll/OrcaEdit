@@ -77,7 +77,7 @@ def bake_timing(project_path, *, asset_hash, source_in=0.0, source_out=None, pla
         normalized.append({'source_in': float(start), 'source_out': float(end), 'rate': float(rate)})
     if total > 60 or math.ceil(total * fps - 1e-8) > 1800:
         raise ValueError('Retimed output is limited to 60 seconds and 1800 frames')
-    version = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
+    version = subprocess.run(['ffmpeg', '-version'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
     provenance = {'protocol': 1, 'asset_hash': asset_hash, 'source_type': asset.type,
                   'segments': normalized, 'fps': float(fps), 'duration_sec': total, 'ffmpeg': version}
     key = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()
@@ -124,14 +124,14 @@ def bake_timing(project_path, *, asset_hash, source_in=0.0, source_out=None, pla
         if has_audio:
             command += ['-map', '[a]', '-c:a', 'pcm_s16le']
         command += ['-t', f'{total:.12g}', str(output)]
-        rendered = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+        rendered = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
         if rendered.returncode:
             raise ValueError('Timing materialization failed: ' + rendered.stderr.decode(errors='replace')[-300:])
         info = _probe_media(str(output))
         if abs(info['duration_sec'] - total) > 1 / fps + 0.01 or info['has_audio'] != has_audio:
             raise ValueError('Timing QC failed: duration/audio parity mismatch')
         decoded = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(output), '-f', 'null', '-'],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
         if decoded.returncode:
             raise ValueError('Timing QC failed: output cannot be fully decoded')
         result = AssetStore(paths.assets_dir).ingest(str(output), transcribe=False, provider=TIMING_PROVIDER,

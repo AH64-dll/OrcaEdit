@@ -8,15 +8,23 @@ description: >-
 # Orca Editor Tool Surface
 
 Start with [`open-edit-mcp.md`](open-edit-mcp.md). Priority order:
-**1. `query_project` → 2. `edit_project` → 3. `run_script` → 4. `trigger_render`**.
+**`make_video` / `look` / `status` → `query_project` → `edit_project` → `run_script` → `trigger_render`**.
 Review-first connections expose local `query_project` reads and `propose_studio_changes` only.
+
+## 0. Whole Videos (direct connections)
+
+| Tool | Use it for | Main arguments |
+|---|---|---|
+| `make_video` | Everything from one description to a finished, checked file. Safe to repeat | `spec` or `spec_path`, `output`, `render`, `draft`, `wait_sec` |
+| `look` | Pictures now, without rendering | `source` (`.html`, media file, `render`, or empty = timeline), `at` / `scene` / `start`+`end`+`frames`, `crop`, `sound` |
+| `status` | Contents, running work, last export, next step | none |
 
 ## 1. `query_project` (read-only)
 
 | Query | Key params | Returns |
 |---|---|---|
 | `get_editing_context` | `view` (`brief`), optional selection/region/playhead/paging | Compact revision, selection, timed marks, region clips, counts (defaults 20 items / 32 KiB) |
-| `describe` | Optional `name` (or `"ir"`) | Live schema for any query/op or Python IR API |
+| `describe` | Optional `name`: any tool, operation or effect; also `"ops"`, `"effects"`, `"ir"` | Parameters, examples and results |
 | `list_assets` | Optional `detail`, `include_derivatives` | Asset hashes, paths, durations, alignment status |
 | `inspect_media` | `asset_hash`, optional `start_sec`, `end_sec`, `frames` | Cached contact sheet + range transcript (`frames=0` for text only) |
 | `get_transcript_packed` | `asset_hash`, optional `pause_threshold_sec`, `offset`, `limit` | Compact phrase-packed words + silence markers |
@@ -57,7 +65,7 @@ Use only when `edit_project` cannot express the change (e.g., `RawMltXmlOp` for 
 | `overlay` | Burns HyperFrames HTML overlays into proxy review |
 | `graphics` | Renders editable JSX graphics draft to CAS before `commit_graphics` |
 
-Default `wait=false` returns `job_id`; poll `get_render_job`.
+`wait_sec` waits for the result; otherwise it returns `job_id` for `get_render_job(job_id, wait_sec=60)`. `output_path` also writes the file where you want it.
 
 ## Anti-Patterns (Zero-Waste Checklist)
 

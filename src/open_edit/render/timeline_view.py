@@ -66,7 +66,7 @@ def probe_media(path: Path) -> MediaInfo:
             "json",
             str(path),
         ],
-        check=False,
+        stdin=subprocess.DEVNULL, check=False,
         capture_output=True,
         timeout=15,
     )
@@ -110,7 +110,7 @@ def _image(*args: str):
             "png",
             "pipe:1",
         ],
-        check=False,
+        stdin=subprocess.DEVNULL, check=False,
         capture_output=True,
         timeout=30,
     )

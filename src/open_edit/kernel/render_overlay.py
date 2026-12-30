@@ -35,7 +35,7 @@ def _probe_duration(mp4_path: Path) -> float:
         proc = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=codec_type:format=duration", "-of", "json", str(mp4_path)],
-            capture_output=True, text=True, check=False, shell=False, timeout=30,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, shell=False, timeout=30,
         )
         if proc.returncode:
             raise ValueError
@@ -109,7 +109,7 @@ def _run_mlt_only_render(args: dict[str, Any], project_path: Path) -> dict[str, 
     try:
         proc = subprocess.run(
             [sys.executable, "-I", "-m", "open_edit.cli", "render", "--mode", mode, "--json"],
-            cwd=str(project_path),
+            stdin=subprocess.DEVNULL, cwd=str(project_path),
             check=False,
             capture_output=True,
             text=True,

@@ -18,8 +18,24 @@ Inspect advertised tools before planning:
   `query_project` and `edit_project(operation="propose_studio_changes")` are available. Stage
   labeled proposals; the human approves or rejects in Orca. Direct edits, `run_script`, and
   `trigger_render` are unavailable.
-- **Direct** (trusted local): 6 tools — `query_project`, `edit_project`, `run_script`,
-  `trigger_render`, `get_render_job`, `cancel_render_job`.
+- **Direct** (trusted local): 9 tools. Start with `make_video`, `look` and `status`; the others
+  (`query_project`, `edit_project`, `run_script`, `trigger_render`, `get_render_job`,
+  `cancel_render_job`) are for single edits and special exports.
+
+## The Short Way (direct connections)
+
+1. **See** — `look(source="scene.html")` shows one picture per scene in about a second.
+   `look(source="scene.html", scene=3, frames=9)` follows one scene; `at=[52], crop=[x,y,w,h]` enlarges a detail.
+2. **Build** — `make_video(spec={...}, output="video.mp4")`. One description: `picture`, `voice`, `music`,
+   `sounds`. It draws the scenes that changed, updates the timeline as one undo step, exports, checks,
+   and writes the file. Run the same call again after any edit; unchanged parts are reused.
+   `draft=true` gives a quick half-size copy.
+3. **Check** — read `check.problems` in the answer: each has `at` (times) and `fix`. `look(source="render",
+   sound=true)` shows the finished file with its sound level.
+4. **Lost?** — `status` says what exists, what is running (percent, time left) and the next step.
+
+An animated scene is an HTML page with `window.DURATION` and `window.seek = t => ...`; optional
+`window.SCENES` and `window.CUES`. `describe(name="make_video")` has the whole format with examples.
 
 ## 2. Token-Saving Workflow (Minimal Calls)
 
@@ -39,8 +55,12 @@ Inspect advertised tools before planning:
 
 ## 3. Fast Render & Verification Rules
 
-- `trigger_render` defaults to `wait=false` and returns `job_id`. Poll `get_render_job` and check
-  `qc_report.passed` and `qc_report.complete` before reporting success.
+- `make_video` and `trigger_render` run in their own process and finish even if the connection closes.
+  Use `wait_sec` on them or on `get_render_job`; do not poll. Check `check.passed` (make_video) or
+  `qc_report.passed` and `qc_report.complete` (renders) before reporting success.
+- **Untouched pictures are copied:** when picture clips play as they are (H.264, BT.709, export size and
+  frame rate), a final export mixes only the sound. Seconds instead of minutes, no quality loss.
+  `make_video` reports `picture: copied without re-encoding`, or the reason it could not.
 - **GPU fast path:** `brightness`, `contrast`, `saturation`, `color_grade`, `curves`, `colorbalance`,
   captions, multitrack overlays, and `volume`/`gain`/`afade` run on Orca’s direct GPU/FFmpeg path.
   MLT-only ops (`eq`, `panner`, `delay`, `RawMltXmlOp`) fall back cleanly to MLT.

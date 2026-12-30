@@ -100,7 +100,7 @@ def capture(root, revision, plan, frames, raw, sound=None):
             trim = f"trim=start_frame={frame - first}:end_frame={frame - first + count},setpts=PTS-STARTPTS"
             subprocess.run(
                 [*args, "-an", "-vf", trim, "-pix_fmt", "rgba", "-f", "rawvideo", "-"],
-                check=True,
+                stdin=subprocess.DEVNULL, check=True,
                 timeout=8,
                 stdout=output,
                 stderr=subprocess.PIPE,
@@ -121,7 +121,7 @@ def capture(root, revision, plan, frames, raw, sound=None):
                             "s16le",
                             "-",
                         ],
-                        check=True,
+                        stdin=subprocess.DEVNULL, check=True,
                         timeout=8,
                         stdout=pcm,
                         stderr=subprocess.PIPE,

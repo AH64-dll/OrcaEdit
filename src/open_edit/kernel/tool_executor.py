@@ -41,6 +41,9 @@ _KERNEL_HANDLED_TOOLS = frozenset(
         "get_render_job",     # kernel render-service branch
         "cancel_render_job",  # kernel render-service branch
         "trigger_render",     # virtual tool: execute_trigger_render
+        "make_video",         # kernel.jobs + kernel.make_video
+        "look",               # kernel.look
+        "status",             # kernel.status
     }
 )
 
@@ -145,7 +148,7 @@ def _complete_command(store, command_id, name, result):
     if store is None:
         return result
     if _is_error_result(result):
-        if name not in ("query_project", "get_render_job") and result.get("error_code") != "schema_validation_failed":
+        if name not in ("query_project", "get_render_job", "look", "status") and result.get("error_code") != "schema_validation_failed":
             # A mutator can fail after partial effects (e.g. a media import).
             # Replay the same failure receipt; do not repeat uncertain writes.
             store.finish_command(command_id, status="failed", result_json=json.dumps(result, default=str))
@@ -154,7 +157,7 @@ def _complete_command(store, command_id, name, result):
                 conn.execute("DELETE FROM commands WHERE command_id=? AND status='pending'", (command_id,))
     else:
         store.finish_command(command_id, status="done", result_json=json.dumps(result, default=str))
-        if name not in ("query_project", "get_render_job", "cancel_render_job", "trigger_render"):
+        if name not in ("query_project", "get_render_job", "cancel_render_job", "trigger_render", "look", "status"):
             # Preserve the legacy metadata mirror after potential graph writes.
             # A pure read has no reason to load/hash every operation. Never
             # let a delayed writer overwrite a newer commit's metadata.
@@ -265,7 +268,32 @@ def _run_tool(name: str, args: dict[str, Any], project_path: Path) -> dict[str, 
     if err is not None:
         return err
 
+    if name == "make_video":
+        return _make_video(args, project_path)
+    if name == "look":
+        from open_edit.kernel.look import LookError, look
+        from open_edit.render.scene_page import SceneError
+
+        try:
+            return look(project_path, **args)
+        except (LookError, SceneError) as exc:
+            return {"ok": False, "status": "error", "error_code": "cannot_show", "error": str(exc)}
+    if name == "status":
+        from open_edit.kernel.status import status
+
+        return status(project_path)
+
     # Render-job helpers share validation and result envelopes across callers.
+    if name == "get_render_job" and _is_background_job(args.get("job_id")):
+        from open_edit.kernel import jobs
+
+        job = jobs.wait(project_path, args["job_id"], args.get("wait_sec") or 0)
+        return _job_answer(job) if job else {"ok": False, "error": f"job not found: {args['job_id']}"}
+    if name == "cancel_render_job" and _is_background_job(args.get("job_id")):
+        from open_edit.kernel import jobs
+
+        job = jobs.cancel(project_path, args["job_id"])
+        return {**_job_answer(job), "ok": True} if job else {"ok": False, "error": f"job not found: {args['job_id']}"}
     if name == "get_render_job":
         job_id = args.get("job_id")
         if not job_id or not isinstance(job_id, str):
@@ -279,10 +307,17 @@ def _run_tool(name: str, args: dict[str, Any], project_path: Path) -> dict[str, 
             public_job,
         )
 
-        job = DEFAULT_RENDER_JOB_SERVICE.get(project_path, job_id)
+        job = _wait_render(DEFAULT_RENDER_JOB_SERVICE, project_path, job_id, args.get("wait_sec") or 0)
         if job is None:
             return {"ok": False, "error": f"render job not found: {job_id}"}
-        return {"ok": True, **public_job(job, include_details=args.get("include_details", False))}
+        answer = {"ok": True, **public_job(job, include_details=args.get("include_details", False))}
+        if job.status in ("queued", "running"):
+            from open_edit.kernel import progress
+
+            now = progress.read(project_path, job_id)
+            if now:
+                answer["progress"] = {k: v for k, v in now.items() if not k.startswith("_")}
+        return answer
 
     if name == "cancel_render_job":
         job_id = args.get("job_id")
@@ -333,6 +368,111 @@ def _run_tool(name: str, args: dict[str, Any], project_path: Path) -> dict[str, 
         raise ToolNotFound(f"tool not found in open_edit.agent.tools: {name!r}")
 
     return fn(args, str(project_path))
+
+
+def _is_background_job(job_id: Any) -> bool:
+    return isinstance(job_id, str) and job_id.startswith(("make-", "render-"))
+
+
+def _wait_render(service, project_path: Path, job_id: str, seconds: float):
+    import time
+
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        job = service.get(project_path, job_id)
+        if job is None or job.status not in ("queued", "running", "cancelling") or time.monotonic() >= deadline:
+            return job
+        time.sleep(0.1)
+
+
+def _job_answer(job: dict[str, Any]) -> dict[str, Any]:
+    """A job as the caller sees it: the result when finished, otherwise how far it is."""
+    head = {"job_id": job["job_id"], "status": job["status"]}
+    if job["status"] == "succeeded":
+        return {"ok": True, **head, **(job.get("result") or {})}
+    if job["status"] in ("failed", "cancelled"):
+        return {"ok": False, **head, "error": job.get("error") or job["status"],
+                **({"problems": job["problems"]} if job.get("problems") else {})}
+    return {"ok": True, **head, "progress": job.get("progress") or {"stage": "starting"},
+            "message": f"Still working, also if you disconnect. get_render_job(job_id={job['job_id']!r}, wait_sec=60) waits for it."}
+
+
+def _make_video(args: dict[str, Any], project_path: Path) -> dict[str, Any]:
+    from open_edit.kernel import jobs
+    from open_edit.kernel.make_video import prepare
+    from open_edit.kernel.timeline_sync import SpecError
+
+    if not (project_path / ".open_edit" / "edit_graph.db").is_file():
+        from open_edit.kernel.edit_graph_service import initialise_project
+
+        initialise_project(project_path)
+    try:
+        prepare(project_path, args.get("spec"), args.get("spec_path"), args.get("output"))  # every mistake at once, before any slow work
+    except SpecError as exc:
+        return {"ok": False, "status": "error", "error_code": "spec_problems", "error": str(exc), "problems": exc.problems}
+    wanted = {k: v for k, v in args.items() if k != "wait_sec"}
+    job_id = None
+    for job in jobs.recent(project_path, 5):
+        if job["status"] in jobs.DONE or job["kind"] != "make":
+            continue
+        if job["args"] == wanted:
+            job_id = job["job_id"]  # the same request again: follow the one that is running
+        else:
+            return {"ok": False, "status": "error", "error_code": "busy", "job_id": job["job_id"], "progress": job.get("progress"),
+                    "error": f"Another make_video is running ({job['job_id']}). Wait with get_render_job(wait_sec=60) or stop it with cancel_render_job."}
+    job = jobs.wait(project_path, job_id or jobs.start(project_path, "make", wanted), args.get("wait_sec", 50))
+    return _job_answer(job) if job else {"ok": False, "status": "error", "error": "the job record disappeared"}
+
+
+async def _detached_render(args: dict[str, Any], params: dict[str, Any], mode: str, encoder: str | None, project_path: Path) -> dict[str, Any]:
+    """Run the export in its own process, so closing the connection does not stop it."""
+    from open_edit.kernel import jobs
+    from open_edit.kernel.render_jobs import DEFAULT_RENDER_JOB_SERVICE, public_job
+
+    revision = args.get("expected_revision")
+    if revision is not None:
+        current = await asyncio.to_thread(lambda: DEFAULT_RENDER_JOB_SERVICE._graph_fingerprint(project_path)[0])
+        if current != revision:
+            return {"ok": False, "error": f"stale graph revision: expected {revision}, current {current}", "error_code": "render_enqueue_rejected"}
+    target = None
+    if args.get("output_path"):
+        from open_edit.kernel.make_video import output_problem
+
+        target = Path(args["output_path"]).expanduser()
+        target = target if target.is_absolute() else project_path / target
+        problem = output_problem(target, project_path)
+        if problem:
+            return {"ok": False, "status": "error", "error": problem.replace("output", "output_path", 1), "error_code": "schema_validation_failed"}
+    job_id = jobs.start(project_path, "render", {"mode": mode, "params": params, "encoder": encoder, "expected_revision": revision,
+                                                 "output_path": str(target) if target else None})
+    job = jobs.read(project_path, job_id)
+    while job and job["status"] not in jobs.DONE and not job.get("render_job_id"):
+        await asyncio.sleep(0.05)
+        job = jobs.read(project_path, job_id)
+    if job is None or not job.get("render_job_id"):
+        return {"ok": False, "error": (job or {}).get("error") or "the export did not start", "error_code": "render_enqueue_rejected"}
+    render_id, seconds = job["render_job_id"], args.get("wait_sec")
+    limit = float("inf") if args.get("wait") else float(seconds or 0)
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + limit
+    while job and job["status"] not in jobs.DONE and clock() < deadline:
+        await asyncio.sleep(0.1)
+        job = jobs.read(project_path, job_id)
+    finished = DEFAULT_RENDER_JOB_SERVICE.get(project_path, render_id)
+    if job and job["status"] == "succeeded" and finished is not None:
+        if args.get("wait"):  # the established shape of wait=true
+            result = dict(finished.result or {})
+            result.update(render_id=render_id, duration_s=result.get("duration_sec", 0.0), **({"saved_to": str(target)} if target else {}))
+            return result
+        return {"ok": True, **public_job(finished, include_details=False), **({"saved_to": str(target)} if target else {})}
+    if job and job["status"] in jobs.DONE:
+        if args.get("wait"):
+            raise RuntimeError(job.get("error") or f"render ended as {job['status']}")
+        return {"ok": False, "job_id": render_id, "status": job["status"], "error": job.get("error")}
+    return {"ok": True, "job_id": render_id, "status": finished.status if finished else "queued", "mode": mode,
+            **({"progress": job["progress"]} if job and job.get("progress") else {}),
+            "message": "Rendering in the background, also if you disconnect. get_render_job(job_id, wait_sec=60) waits for it."}
+
 
 async def execute_trigger_render(
     args: dict[str, Any], project_path: Path, command_id: str | None = None,
@@ -431,6 +571,11 @@ async def _run_trigger_render(args: dict[str, Any], project_path: Path) -> dict[
     if args.get("wait") is None and "wait" not in args:
         wait = False
 
+    if mode in ("proxy", "final", "overlay"):
+        return await _detached_render(args, params, mode, str(encoder).lower() if encoder else None, project_path)
+    if args.get("output_path"):
+        return {"ok": False, "status": "error", "error": f"output_path works with proxy, final and overlay, not {mode}",
+                "error_code": "schema_validation_failed"}
 
     from open_edit.kernel.render_jobs import DEFAULT_RENDER_JOB_SERVICE, RenderEnqueueError
 
@@ -444,6 +589,12 @@ async def _run_trigger_render(args: dict[str, Any], project_path: Path) -> dict[
         )
     except RenderEnqueueError as exc:
         return {"ok": False, "error": str(exc), "error_code": "render_enqueue_rejected"}
+    if not wait and args.get("wait_sec"):
+        from open_edit.kernel.render_jobs import public_job
+
+        with contextlib.suppress(TimeoutError):
+            job = await asyncio.wait_for(asyncio.shield(DEFAULT_RENDER_JOB_SERVICE.wait(project_path, job.job_id)), args["wait_sec"])
+            return {"ok": job.status == "succeeded", **public_job(job, include_details=False)}
     if not wait:
         return {
             "ok": True,

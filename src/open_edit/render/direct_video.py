@@ -12,7 +12,6 @@ back to MLT with zero behavior change.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import os
@@ -22,6 +21,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from open_edit.kernel import progress
 from open_edit.render.hw_accel import resolve_gpu_ffmpeg
 from open_edit.render.melt_runner import PipeResult
 from open_edit.storage.assets import AssetStore
@@ -161,7 +161,7 @@ def _probe_video_stream(path: str | Path) -> dict[str, Any] | None:
         "duration": duration,
         "start_time": start_time,
         "is_still": is_still,
-        "cuda_ok": (not is_still) and codec in _CUDA_DECODABLE_CODECS and pix_fmt in ("yuv420p", "yuvj420p", "nv12"),
+        "cuda_ok": (not is_still) and str(v.get("color_space")) not in _BT601 and codec in _CUDA_DECODABLE_CODECS and pix_fmt in ("yuv420p", "yuvj420p", "nv12"),
         "color_range": str(v.get("color_range") or "tv"),
         "color_space": str(v.get("color_space") or "bt709"),
     }
@@ -344,7 +344,7 @@ def _segments(timeline, paths, profile):
     return cuts, fps, total
 
 
-def _plan_direct_segments(timeline, paths, profile):
+def _plan_direct_segments(timeline, paths, profile, *, limit: int = 48):
     """Flexible direct-render segment planner supporting effects, gaps, stills, and mixed media.
 
     Returns ``(segments, track_filters, fps, total_frames, clip_count)`` or None.
@@ -387,7 +387,7 @@ def _plan_direct_segments(timeline, paths, profile):
         if not path or not Path(path).is_file():
             return None
         if path not in probed:
-            if len(probed) >= 32:
+            if len(probed) >= max(32, limit):
                 return None
             info = _probe_video_stream(path)
             if not info:
@@ -445,7 +445,7 @@ def _plan_direct_segments(timeline, paths, profile):
             clip_count += 1
 
         cursor += count
-        if len(segments) > 48:
+        if len(segments) > limit:
             return None
 
     if cursor < total_frames:
@@ -737,6 +737,106 @@ def _plan_direct_audio(timeline, paths: dict[str, str], fps: Fraction, total_fra
     return {"has_audio": any_real_audio, "tracks": track_plans, "total_dur": total_dur}
 
 
+_EXACT = "accurate_rnd+full_chroma_int+bicubic"  # the default rounding is off by up to 4 levels
+_BT601 = frozenset({"bt470bg", "smpte170m", "bt601", "fcc"})
+
+
+def rec709_filter(info: dict[str, Any]) -> str:
+    """Convert BT.601 or full-range video to the BT.709 the export is labelled as.
+
+    Relabelling without converting shifts every colour a little (reds and
+    greens come out darker), which is easy to miss and impossible to undo.
+    """
+    pix = str(info["pix_fmt"])
+    if not pix.startswith(("yuv", "nv12", "nv21")):
+        return f"scale=out_color_matrix=bt709:out_range=tv:flags={_EXACT},format=yuv420p"  # RGB and grey pictures
+    old_matrix = info["color_space"] in _BT601 or (info["is_still"] and info["color_space"] != "bt709")
+    full = info["color_range"] == "pc" or pix.startswith("yuvj")
+    if not old_matrix and not full:
+        return ""
+    return (f"scale=in_color_matrix={'bt601' if old_matrix else 'bt709'}:out_color_matrix=bt709:"
+            f"in_range={'full' if full else 'tv'}:out_range=tv:flags={_EXACT},format=yuv420p")
+
+
+def audio_graph(direct_audio: dict[str, Any], *, first_input: int,
+                reuse: dict[tuple[str, float], int] | None = None):
+    """FFmpeg inputs and filters for a planned mix: ``(inputs, filters, label, next_input)``.
+
+    A file used by many short clips is opened once and split, so a timeline
+    with hundreds of sound effects does not open hundreds of files. Silence
+    before a clip is a delay, not a generated stream.
+    """
+    if not direct_audio["has_audio"]:
+        return [], [], None, first_input
+    reuse = reuse or {}
+    inputs: list[str] = []
+    filters: list[str] = []
+    index = first_input
+    # Each FFmpeg filtergraph stream pad can only be consumed once.
+    consumed: set[int] = set()
+    clips: list[tuple[float, dict[str, Any]]] = []
+    for pieces in direct_audio["tracks"]:
+        at = 0.0
+        for piece in pieces:
+            if piece["kind"] == "clip":
+                clips.append((at, piece))
+            at += piece["dur"]
+    uses: dict[str, list[int]] = {}
+    for number, (_at, piece) in enumerate(clips):
+        uses.setdefault(piece["path"], []).append(number)
+    source_label: dict[int, tuple[str, float]] = {}
+    for path, numbers in uses.items():
+        short = [n for n in numbers if clips[n][1]["in_sec"] + clips[n][1]["dur"] <= 30.0]
+        if len(short) > 1:
+            inputs += ["-i", path]
+            names = [f"[src{index}u{k}]" for k in range(len(short))]
+            filters.append(f"[{index}:a:0]asplit={len(short)}{''.join(names)}")
+            for name, n in zip(names, short, strict=True):
+                source_label[n] = (name, clips[n][1]["in_sec"])
+            index += 1
+        for n in numbers:
+            if n in source_label:
+                continue
+            piece = clips[n][1]
+            known = reuse.get((path, round(piece["in_sec"], 5)))
+            if known is not None and known not in consumed:
+                consumed.add(known)
+                source_label[n] = (f"[{known}:a:0]", 0.0)
+                continue
+            if piece["in_sec"] > 0:
+                inputs += ["-ss", f"{piece['in_sec']:.9f}"]
+            inputs += ["-i", path]
+            source_label[n] = (f"[{index}:a:0]", 0.0)
+            index += 1
+    names = []
+    for n, (at, piece) in enumerate(clips):
+        source, skip = source_label[n]
+        trim = f"atrim=start={skip:.9f}:duration={piece['dur']:.9f}" if skip else f"atrim=duration={piece['dur']:.9f}"
+        chain = [trim, "asetpts=PTS-STARTPTS", "aresample=48000:async=1:first_pts=0",
+                 "aformat=sample_rates=48000:channel_layouts=stereo", *piece["filters"]]
+        delay = round(at * 48000)
+        if delay:
+            chain.append(f"adelay=delays={delay}S:all=1")
+        name = f"[clip{n}]"
+        filters.append(f"{source}{','.join(chain)}{name}")
+        names.append(name)
+    total = direct_audio["total_dur"]
+    # Mix in groups: one mixer with hundreds of inputs is much slower than a few small ones.
+    group = 0
+    while len(names) > 24:
+        rest = []
+        for i in range(0, len(names), 24):
+            part = names[i:i + 24]
+            name = f"[mix{group}]"
+            group += 1
+            filters.append(f"{''.join(part)}amix=inputs={len(part)}:duration=longest:normalize=0{name}")
+            rest.append(name)
+        names = rest
+    head = f"amix=inputs={len(names)}:duration=longest:normalize=0," if len(names) > 1 else ""
+    filters.append(f"{''.join(names)}{head}apad=whole_dur={total:.9f},atrim=duration={total:.9f}[aout]")
+    return inputs, filters, "[aout]", index
+
+
 def _build_command(
     cmds,
     segments: list[dict[str, Any]],
@@ -859,6 +959,9 @@ def _build_command(
             if not seg["exact_fps"]:
                 chain.append(f"fps={fps_str}")
             chain.append(f"trim=end_frame={seg['frames']},setpts=PTS-STARTPTS")
+            convert = rec709_filter(info)
+            if convert:
+                chain.append(convert)
             # Normalize to yuv420p for exact MLT lutyuv / eq / overlay compatibility.
             same_size = (info["width"], info["height"]) == (w, h) and info["sar"] == "1:1"
             if not same_size:
@@ -913,53 +1016,10 @@ def _build_command(
     # Build direct single-process audio filter graph (zero melt subprocess!).
     audio_map_label: str | None = None
     if use_direct_audio:
-        if direct_audio["has_audio"]:
-            # Each FFmpeg filtergraph stream pad can only be consumed once.
-            consumed_audio_inputs: set[int] = set()
-            track_out_labels: list[str] = []
-            for ti, pieces in enumerate(direct_audio["tracks"]):
-                piece_labels: list[str] = []
-                for pi, piece in enumerate(pieces):
-                    plabel = f"[at{ti}p{pi}]"
-                    if piece["kind"] == "silence":
-                        filters.append(
-                            f"anullsrc=r=48000:cl=stereo:d={piece['dur']:.9f},"
-                            f"atrim=duration={piece['dur']:.9f},asetpts=PTS-STARTPTS{plabel}"
-                        )
-                    else:
-                        key = (piece["path"], round(piece["in_sec"], 5))
-                        cand = video_input_lookup.get(key)
-                        if cand is not None and cand not in consumed_audio_inputs:
-                            ain_idx = cand
-                        else:
-                            ain_idx = input_idx
-                            if piece["in_sec"] > 0:
-                                args += ["-ss", f"{piece['in_sec']:.9f}"]
-                            args += ["-i", piece["path"]]
-                            input_idx += 1
-                        consumed_audio_inputs.add(ain_idx)
-                        trim_str = f"atrim=duration={piece['dur']:.9f},asetpts=PTS-STARTPTS"
-                        achain = [
-                            trim_str,
-                            "aresample=48000:async=1:first_pts=0",
-                            "aformat=sample_rates=48000:channel_layouts=stereo",
-                            *piece["filters"],
-                        ]
-                        filters.append(f"[{ain_idx}:a:0]{','.join(achain)}{plabel}")
-                    piece_labels.append(plabel)
-                tlabel = f"[atrk{ti}]"
-                if len(piece_labels) == 1:
-                    filters.append(f"{piece_labels[0]}anull{tlabel}")
-                else:
-                    filters.append(f"{''.join(piece_labels)}concat=n={len(piece_labels)}:v=0:a=1{tlabel}")
-                track_out_labels.append(tlabel)
-            if len(track_out_labels) == 1:
-                audio_map_label = track_out_labels[0]
-            else:
-                filters.append(
-                    f"{''.join(track_out_labels)}amix=inputs={len(track_out_labels)}:duration=longest:normalize=0[aout]"
-                )
-                audio_map_label = "[aout]"
+        audio_inputs, audio_filters, audio_map_label, input_idx = audio_graph(
+            direct_audio, first_input=input_idx, reuse=video_input_lookup)
+        args += audio_inputs
+        filters += audio_filters
 
     # Add -movflags +faststart for MP4/MOV so publish_export can skip remuxing!
     output_path = encode_args[-1]
@@ -1026,6 +1086,7 @@ def run_direct(plan, profile, cmds, deadline, diagnostics):
         if not built:
             return None
         command, mode_tag = built
+        command[1:1] = progress.ffmpeg_args("encoding", count / float(fps))
         output_path = command[-1]
         if direct_audio is not None:
             report["direct_audio"] = True

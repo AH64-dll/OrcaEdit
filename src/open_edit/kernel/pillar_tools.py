@@ -85,7 +85,21 @@ def _with_project_id(params: dict[str, Any], project_path: Path) -> dict[str, An
 
 def _stale_revision(exc):
     return {"status": "error", "ok": False, "error_code": "stale_revision",
-            "expected_revision": exc.expected, "graph_revision": exc.actual, "error": str(exc)}
+            "expected_revision": exc.expected, "graph_revision": exc.actual,
+            "error": f"{exc}. The project changed since you read it. Look at it again, then send the edit with expected_revision={exc.actual}."}
+
+
+def _unknown(what: str, name: str, options) -> dict[str, Any]:
+    import difflib
+
+    from open_edit.kernel.capability_docs import operations
+
+    if what == "operation" and name in operations():
+        return {"status": "error", "error_code": "unknown_operation",
+                "error": f"{name!r} is a timeline operation: send it inside apply_studio_changes ops. describe(name={name!r}) shows its fields."}
+    close = difflib.get_close_matches(str(name), list(options), 2, 0.5)
+    return {"status": "error", "error_code": f"unknown_{what.replace(' ', '_')}",
+            "error": f"unknown {what}: {name!r}." + (f" Did you mean {' or '.join(close)}?" if close else "") + " query_project(query='describe') lists everything."}
 
 
 def dispatch_query(query: str, params: dict[str, Any], project_path: Path) -> dict[str, Any]:
@@ -144,7 +158,36 @@ def dispatch_query(query: str, params: dict[str, Any], project_path: Path) -> di
 
 
 def describe_capability(name: str | None = None) -> dict[str, Any]:
-    """Discover parameters only when needed, rather than loading every manual."""
+    """Parameters, examples and results of one capability, or the list of all of them."""
+    from open_edit.kernel import capability_docs
+
+    if name is not None and not isinstance(name, str):
+        return {'status': 'error', 'error': 'name must be text'}
+    extra = capability_docs.lookup(name) if name else None
+    if extra is not None and 'status' in extra:
+        return extra
+    base = _describe(name)
+    if name is None:
+        base['start_here'] = ['make_video', 'look', 'status']
+        base['reference'] = {'ops': 'every timeline operation with its fields', 'effects': 'every effect', 'ir': 'Python API for run_script'}
+        return base
+    if base.get('status') == 'error':
+        import difflib
+
+        known = capability_docs.names() | set(_QUERY_ROUTING) | set(_EDIT_ROUTING) | set(_GENERATE_ROUTING)
+        close = difflib.get_close_matches(name, known, 3, 0.5)
+        base['error'] = f"Nothing is called {name!r}." + (f" Did you mean {', '.join(close)}?" if close else " Leave name out to list everything.")
+        return base
+    if extra:
+        params = extra.get('params')
+        base.update({k: v for k, v in extra.items() if k != 'params'})
+        if params:
+            base['parameters'] = params
+    return base
+
+
+def _describe(name: str | None = None) -> dict[str, Any]:
+    """The part of the reference that comes straight from the code."""
     import inspect
 
     from open_edit.kernel.tool_registry import TOOL_REGISTRY, describe_tool
@@ -308,7 +351,7 @@ def dispatch_edit(operation: str, params: dict[str, Any], project_path: Path) ->
         return _apply_generated_ops(dict(params) if params else {}, project_path)
     fn = TOOL_TABLE[_EDIT_ROUTING[operation]] if operation in _EDIT_ROUTING else None
     if fn is None:
-        return {"status": "error", "error": f"unknown operation: {operation!r}"}
+        return _unknown("operation", operation, _EDIT_ROUTING)
     p = _with_project_id(params, project_path)
     return fn(p, str(project_path))
 
@@ -366,6 +409,6 @@ def dispatch_generate(kind: str, params: dict[str, Any], project_path: Path) -> 
     """Generate creative suggestions (SFX, music, visuals, Remotion, silence cuts)."""
     fn = TOOL_TABLE[_GENERATE_ROUTING[kind]] if kind in _GENERATE_ROUTING else None
     if fn is None:
-        return {"status": "error", "error": f"unknown generate kind: {kind!r}"}
+        return _unknown("generate kind", kind, _GENERATE_ROUTING)
     p = _with_project_id(dict(params) if params else {}, project_path)
     return fn(p, str(project_path))

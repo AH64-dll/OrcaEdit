@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -70,6 +72,35 @@ def _require_mcp():
     )
 
 
+def _progress_ticker(server: Any, project_path: Path) -> asyncio.Task | None:
+    """Tell clients that asked for it how far a long call is, about once a second."""
+    try:
+        context = server.request_context
+        token = context.meta.progressToken if context.meta else None
+    except LookupError:
+        return None
+    if token is None:
+        return None
+
+    async def tick() -> None:
+        from open_edit.kernel.status import running_jobs
+
+        last = -1.0
+        while True:
+            await asyncio.sleep(1)
+            with contextlib.suppress(Exception):
+                working = await asyncio.to_thread(running_jobs, project_path)
+                if working:
+                    now = working[0]
+                    # Stages start again at zero; the protocol wants a number that only grows.
+                    last = max(last + 0.01, float(now.get("elapsed_sec") or 0))
+                    left = f", about {now['left_sec']} s left" if now.get("left_sec") else ""
+                    done = f" {now['percent']:.0f}%" if now.get("percent") is not None else ""
+                    await context.session.send_progress_notification(token, last, message=f"{now.get('stage', 'working')}{done}{left}")
+
+    return asyncio.create_task(tick())
+
+
 def build_server(project_path: Path, *, review_first: bool = False, session_token: str | None = None):
     """Construct an MCP ``server`` bound to ``project_path``."""
     (
@@ -124,7 +155,14 @@ def build_server(project_path: Path, *, review_first: bool = False, session_toke
     @server.call_tool()
     async def call_tool(name: str, arguments: dict | None) -> Any:
         dispatch = profile.dispatch if profile else review_profile.dispatch if review_first else dispatch_mcp_tool
-        result = await dispatch(name, arguments, project_path)
+        ticker = None
+        if dispatch is dispatch_mcp_tool and name in ("make_video", "trigger_render", "get_render_job"):
+            ticker = _progress_ticker(server, project_path)
+        try:
+            result = await dispatch(name, arguments, project_path)
+        finally:
+            if ticker is not None:
+                ticker.cancel()
         if not isinstance(result, dict):
             result = {
                 "ok": False,
@@ -164,6 +202,13 @@ def build_server(project_path: Path, *, review_first: bool = False, session_toke
             attachment = query_image(result, arguments, project_path)
             if attachment:
                 content.append(ImageContent(**attachment))
+        if not failed and name == "look" and result.get("image_path"):
+            import base64
+
+            from mcp.types import ImageContent
+
+            shown = Path(result["image_path"])
+            content.append(ImageContent(type="image", data=base64.b64encode(shown.read_bytes()).decode(), mimeType="image/jpeg"))
         return call_tool_result(
             content=content,
             isError=failed,
@@ -293,8 +338,13 @@ async def run_stdio(project_path: Path, *, review_first: bool = False, session_t
     """Serve MCP over stdin/stdout for the pinned project."""
     _server_cls, stdio_server, *_rest = _require_mcp()
     server = build_server(project_path, review_first=review_first, session_token=session_token)
+    import anyio
+
+    from open_edit.mcp.stdio_guard import isolate_stdio
+
+    stdin, stdout = isolate_stdio()
     try:
-        async with stdio_server() as (read_stream, write_stream):
+        async with stdio_server(anyio.wrap_file(stdin), anyio.wrap_file(stdout)) as (read_stream, write_stream):
             await server.run(
                 read_stream,
                 write_stream,
@@ -332,11 +382,15 @@ def main(argv: list[str] | None = None) -> int:
     activate()
     args = parse_args(argv)
     try:
-        project_path = resolve_project_path(args.project)
+        project_path = resolve_project_path(args.project, allow_new=not (args.review_first or args.session))
     except ProjectPathError as exc:
         print(f"open-edit-mcp: {exc}", file=sys.stderr)
         return 2
 
+    if not args.session:
+        # Agents work on original files. Preview copies are made when the editor
+        # needs them, not in the background of every import.
+        os.environ.setdefault("OPEN_EDIT_SOURCE_PROXY_AUTO", "0")
     try:
         asyncio.run(run_stdio(project_path, review_first=args.review_first, session_token=args.session))
     except KeyboardInterrupt:

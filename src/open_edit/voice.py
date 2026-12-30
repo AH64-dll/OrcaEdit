@@ -104,7 +104,7 @@ try {
                     "-Command",
                     script,
                 ],
-                env={**os.environ, "ORCA_DICTATION": str(wav)},
+                stdin=subprocess.DEVNULL, env={**os.environ, "ORCA_DICTATION": str(wav)},
                 capture_output=True,
                 timeout=25,
                 creationflags=subprocess.CREATE_NO_WINDOW,

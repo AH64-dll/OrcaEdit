@@ -14,8 +14,10 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from open_edit.agent.skills.silence_cutter import no_word_split_check as no_word_split_check
-from open_edit.qc.black_frames import list_black_frames
-from open_edit.qc.frozen_frames import list_frozen_frames
+from open_edit.qc.black_frames import BlackFramesResult
+from open_edit.qc.frozen_frames import DEFAULT_FREEZE_NOISE_DB, FrozenFramesResult
+from open_edit.qc.loudness import advice, measure_loudness
+from open_edit.qc.picture_scan import failures, scan_picture
 from open_edit.qc.policy import (
     QC_CHECK_NAMES,
     QCMode,
@@ -76,6 +78,11 @@ class QCReport(BaseModel):
     spans: dict[str, list[dict]] = {}
     source_known_spans: dict[str, list[dict]] = {}
     duration_sec: float | None = None
+    # What to do next, in plain words: {"check", "at", "what", "fix"} per finding.
+    problems: list[dict] = []
+    # Things worth knowing that do not fail the export.
+    notes: list[str] = []
+    sound: dict | None = None
 
     @classmethod
     def from_checks(cls, checks: list[QCCheck]) -> QCReport:
@@ -102,6 +109,58 @@ def _policy_skipped_check(name: str, policy: QCPolicy) -> QCCheck:
             "render completed successfully"
         ),
     )
+
+
+def _clock(seconds: float) -> str:
+    minutes, rest = divmod(max(0.0, seconds), 60)
+    return f"{int(minutes)}:{rest:05.2f}"
+
+
+def _where(spans: list[dict], limit: int = 6) -> str:
+    text = ", ".join(f"{_clock(s['start_sec'])}-{_clock(s['end_sec'])} ({s['duration_sec']:.1f} s)" for s in spans[:limit])
+    return text + (f" and {len(spans) - limit} more" if len(spans) > limit else "")
+
+
+_FIXES = {
+    "black_frames": "Fill the gap between picture clips, or fade over less than half a second. Use look(start_sec, end_sec) to see it.",
+    "frozen_frames": "Add slow movement there (a gentle drift is enough), shorten the clip, or keep it if the still is intended.",
+    "streams": "The export needs a picture and a sound track. Add a sound or voice clip.",
+    "duration": "The file is not as long as the timeline. Check that the last clip's source is long enough.",
+    "audio_sync": "Sound and picture end at different times. Trim the longer one to the other's end.",
+    "silence": "Sound could not be read. Check the audio clips with check().",
+    "thumbnail": "The first frame could not be read; the file may be damaged. Render again.",
+}
+
+
+def explain(checks: list[QCCheck], spans: dict[str, list[dict]]) -> list[dict]:
+    """Turn failed checks into findings that say where and what to do."""
+    out = []
+    for check in checks:
+        if check.passed:
+            continue
+        item = {"check": check.name, "what": check.detail, "fix": _FIXES.get(check.name, "See what for the cause, then render again.")}
+        if spans.get(check.name):
+            item["at"] = [[round(s["start_sec"], 2), round(s["end_sec"], 2)] for s in spans[check.name][:20]]
+        out.append(item)
+    return out
+
+
+def _look_at_picture(path: str, duration: float | None, timeout: float) -> tuple[BlackFramesResult, FrozenFramesResult]:
+    """Black and frozen stretches from one shared decode."""
+    from open_edit.qc import black_frames as black
+
+    base = {"in_sec": 0.0, "out_sec": 0.0, "threshold": black.DEFAULT_BLACK_THRESHOLD, "min_sec": black.DEFAULT_BLACK_MIN_SEC}
+    still = {"min_sec": FROZEN_MIN_SEC, "noise_db": DEFAULT_FREEZE_NOISE_DB}
+    try:
+        if not duration:
+            raise ValueError("could not read the video's length")
+        found = failures(scan_picture(path, duration, timeout=timeout), still_min=FROZEN_MIN_SEC)
+    except Exception as exc:
+        error = f"ffmpeg timed out after {timeout:g}s" if "timed out" in str(exc) else str(exc)
+        return (BlackFramesResult(ok=False, spans=[], error=error, **base),
+                FrozenFramesResult(ok=False, spans=[], error=error, **still))
+    return (BlackFramesResult(ok=True, spans=found["black_frames"], **base),
+            FrozenFramesResult(ok=True, spans=found["frozen_frames"], **still))
 
 
 def _is_timeout(error: str | None) -> bool:
@@ -133,6 +192,7 @@ def run_qc_gate(
     mode: str | None = None,
     source_baseline: dict | None = None,
     policy: QCPolicy | QCMode | None = None,
+    known_picture: dict | None = None,
 ) -> QCReport:
     """Run all QC checks against a rendered video file.
 
@@ -150,6 +210,9 @@ def run_qc_gate(
         HTML overlays were requested and burned.
     policy:
         QC work policy. ``None`` preserves the historical full gate.
+    known_picture:
+        Black and frozen stretches already found in a picture that was copied
+        unchanged into this file. The picture is then not decoded again.
     """
     resolved_policy = _normalize_policy(policy)
     qc_t0 = time.monotonic()
@@ -279,6 +342,7 @@ def run_qc_gate(
 
     complete = True
     thumb_future = None
+    loudness = None
     if resolved_policy.mode == "light":
         # A cold proxy still gets the cheap structural checks above. The
         # decode-heavy detectors and frame extraction are intentionally absent.
@@ -286,29 +350,31 @@ def run_qc_gate(
             checks.append(_policy_skipped_check(name, resolved_policy))
         complete = False
     else:
-        # Run decode-heavy detectors and thumbnail extraction in parallel to
-        # cut full-QC wall time by ~3x for agent renders.
         from concurrent.futures import ThreadPoolExecutor
 
-        black_timeout = _bounded_timeout(
-            resolved_policy.blackdetect_timeout(duration_sec),
+        picture_timeout = _bounded_timeout(
+            max(120.0, resolved_policy.blackdetect_timeout(duration_sec)),
             resolved_policy,
             qc_t0,
         )
-        frozen_timeout = _remaining_budget(resolved_policy, qc_t0)
         silence_timeout = _remaining_budget(resolved_policy, qc_t0)
         thumb_path = Path(output_thumb_dir) / f"{Path(video_path).stem}_thumb.jpg"
 
         with ThreadPoolExecutor(max_workers=4) as pool:
-            f_black = pool.submit(list_black_frames, video_path, timeout_s=black_timeout)
-            f_frozen = pool.submit(
-                list_frozen_frames, video_path,
-                min_sec=FROZEN_MIN_SEC, timeout_s=frozen_timeout,
-            )
+            f_picture = None
+            if known_picture is None:
+                f_picture = pool.submit(_look_at_picture, video_path, duration_sec, picture_timeout)
+            f_loud = pool.submit(measure_loudness, video_path)
             f_silence = pool.submit(list_silence, video_path, timeout_s=silence_timeout)
             f_thumb = pool.submit(get_thumbnail, video_path, 0.0, str(thumb_path))
-            bf_result = f_black.result()
-            ff_result = f_frozen.result()
+            if f_picture is not None:
+                bf_result, ff_result = f_picture.result()
+            else:
+                bf_result = BlackFramesResult(ok=True, in_sec=0.0, out_sec=0.0, threshold=0.1, min_sec=0.5,
+                                              spans=known_picture["black_frames"])
+                ff_result = FrozenFramesResult(ok=True, min_sec=FROZEN_MIN_SEC, noise_db=DEFAULT_FREEZE_NOISE_DB,
+                                               spans=known_picture["frozen_frames"])
+            loudness = f_loud.result()
             sil_result = f_silence.result()
             thumb_future = (thumb_path, f_thumb.result())
 
@@ -330,6 +396,7 @@ def run_qc_gate(
                 f"{len(black_spans)} black spans "
                 f"({len(new_black_spans)} new; "
                 f"{len(black_spans) - len(new_black_spans)} source-known)"
+                + (f": {_where(new_black_spans or black_spans)}" if black_spans else "")
                 if bf_result.ok else (bf_result.error or "failed")
             ),
         ))
@@ -359,6 +426,7 @@ def run_qc_gate(
                 f"({len(new_frozen_spans)} new; "
                 f"{len(frozen_spans) - len(new_frozen_spans)} source-known; "
                 f"min {FROZEN_MIN_SEC:.1f}s)"
+                + (f": {_where(new_frozen_spans or frozen_spans)}" if frozen_spans else "")
                 if ff_result.ok else (ff_result.error or "failed")
             ),
         ))
@@ -431,6 +499,14 @@ def run_qc_gate(
     report.spans = spans
     report.source_known_spans = source_known_spans
     report.duration_sec = duration_sec
+    report.sound = loudness
+    report.problems = explain(checks, spans)
+    report.notes = advice(loudness)
+    for name, words in (("black_frames", "is black"), ("frozen_frames", "stands still")):
+        known = [s for s in spans[name] if _span_covered_by_source(s, source_known_spans[name])]
+        if known:
+            report.notes.append(f"The source picture itself {words} at {_where(known)}. Not counted as an export "
+                                f"error. If it is not intended: {_FIXES[name]}")
     return report
 
 

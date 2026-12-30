@@ -33,7 +33,7 @@ def _probe_dimensions(path: str) -> tuple[int, int]:
             "-of", "default=noprint_wrappers=1:nokey=0",
             path,
         ],
-        capture_output=True, text=True, timeout=30,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
     )
     w, h = 0, 0
     for line in (out.stdout or "").splitlines():
@@ -92,7 +92,7 @@ def get_thumbnail(
         "-vframes", "1", "-vf", vf,
         "-q:v", str(JPEG_QUALITY), "-fs", str(MAX_BYTES), output_path,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     if proc.returncode != 0 or not Path(output_path).is_file():
         lines = (proc.stderr or "").strip().splitlines()
         return ThumbnailResult(

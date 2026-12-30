@@ -143,7 +143,7 @@ def validate_or_error(name: str, args: dict[str, Any]) -> dict[str, Any] | None:
         return {
             "ok": False,
             "status": "error",
-            "error": "schema_validation_failed",
+            "error": f"{exc}. query_project(query='describe', params={{'name': '{name}'}}) shows every field.",
             "error_code": "schema_validation_failed",
             "detail": str(exc),
             "expected_keys": [

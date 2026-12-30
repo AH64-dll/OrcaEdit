@@ -233,6 +233,42 @@ def _combined_black_and_freeze_scan(
     return blacks, frozens, []
 
 
+def _shared_scan(asset_hash: str, path: Path, cache_dir: str | Path | None):
+    """The remembered whole-file scan, also used by ``check`` and the export gate."""
+    if cache_dir is None:
+        return None
+    from open_edit.qc.picture_scan import cached_scan, failures
+
+    try:
+        found = failures(cached_scan(asset_hash, path, probe_duration(path), cache_dir))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+    return found["black_frames"], found["frozen_frames"], []
+
+
+def known_picture_scan(timeline: Timeline, asset_paths: dict[str, str], cache_dir: str | Path,
+                       output: str | Path) -> dict[str, Any] | None:
+    """What the export check would find in a picture that was copied from checked sources."""
+    from open_edit.qc.picture_scan import _scan_part, cached_scan, failures, timeline_scan
+
+    try:
+        pieces = []
+        for track in timeline.tracks:
+            if track.kind == "video" and not track.hidden:
+                for clip in sorted(track.clips, key=lambda c: c.position_sec):
+                    path = asset_paths[clip.asset_hash]
+                    pieces.append((clip.position_sec, clip.in_point_sec, clip.out_point_sec,
+                                   cached_scan(clip.asset_hash, path, probe_duration(path), cache_dir)))
+        found, doubtful = timeline_scan(pieces)
+        for start, end in doubtful:
+            first = max(0.0, start - 0.3)
+            _black, still = _scan_part(str(output), first, end - first + 0.3, 120.0)
+            found["still"] += [s for s in still if s["duration_sec"] >= 1.0]
+        return failures(found)
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        return None
+
+
 def _source_sha256(path: Path, asset_hash: str) -> str:
     # CAS assets are stored as immutable SHA-256 content-addressed files;
     # avoid re-reading gigabytes of media on every export.
@@ -314,9 +350,11 @@ def collect_source_baseline(
                         frozen_by_path[key] = cached.get("frozen", [])
                     else:
                         extent = source_end_by_path.get(key, 0.0)
-                        combined = _combined_black_and_freeze_scan(
-                            str(path), scale_height=DEFAULT_SCALE_HEIGHT, out_sec=extent,
-                        )
+                        combined = _shared_scan(clip.asset_hash, path, cache_dir)
+                        if combined is None:
+                            combined = _combined_black_and_freeze_scan(
+                                str(path), scale_height=DEFAULT_SCALE_HEIGHT, out_sec=extent,
+                            )
                         if combined is not None:
                             black_by_path[key], frozen_by_path[key], _ = combined
                             if cache_dir is not None:
@@ -609,7 +647,7 @@ def _video_layout(video_path: Path) -> tuple[int, int, float]:
             "-show_entries", "stream=width,height,avg_frame_rate",
             "-of", "json", str(video_path),
         ],
-        capture_output=True, text=True, timeout=30, check=True,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True,
     )
     stream = (json.loads(proc.stdout).get("streams") or [{}])[0]
     num, _, denom = str(stream.get("avg_frame_rate") or "30/1").partition("/")
@@ -639,7 +677,7 @@ def _repair_video_codec() -> tuple[str, tuple[str, ...]]:
         try:
             probe = subprocess.run(
                 [ffmpeg, "-hide_banner", "-encoders"],
-                capture_output=True, text=True, timeout=15,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
             )
             if "h264_nvenc" in probe.stdout:
                 return "h264_nvenc", ("-preset", "p4", "-rc", "constqp", "-cq", "18")
@@ -672,7 +710,7 @@ def _repair_stream(
                 "-i", str(input_path), "-map", "0:v:0", "-an",
                 "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         try:
             encoder = subprocess.Popen(

@@ -90,7 +90,7 @@ def list_black_frames(
     timeout = 60.0 if timeout_s is None else max(0.001, float(timeout_s))
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return BlackFramesResult(

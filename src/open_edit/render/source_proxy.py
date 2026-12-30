@@ -96,7 +96,7 @@ def _probe_nvenc() -> bool:
         kwargs: dict = {"capture_output": True, "text": True, "timeout": 15}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        proc = subprocess.run(command, **kwargs)
+        proc = subprocess.run(command, stdin=subprocess.DEVNULL, **kwargs)
     except (OSError, subprocess.TimeoutExpired):
         _NVENC_PROBE_OK = False
         return False
@@ -287,6 +287,7 @@ def generate_asset_proxy(
 
         vcodec, codec_flags = _resolve_encoder(profile)
         run_kwargs: dict = {
+            "stdin": subprocess.DEVNULL,
             "capture_output": True,
             "text": True,
             "check": False,

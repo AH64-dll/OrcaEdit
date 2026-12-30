@@ -23,7 +23,6 @@ import math
 import shutil
 import subprocess
 import time
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -67,7 +66,7 @@ def make_decode_probe(directory: Path) -> Path | None:
             [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
              "color=black:s=1280x720:r=30:d=1", "-an", "-c:v", "libx264",
              "-preset", "ultrafast", "-threads", "2", str(path)],
-            capture_output=True, timeout=10, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -253,7 +252,7 @@ def run_cuda_fastpath(
         a_t0 = time.monotonic()
         try:
             a_proc = subprocess.run(
-                audio_cmd, capture_output=True, text=True, timeout=timeout_s,
+                audio_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s,
             )
         except subprocess.TimeoutExpired:
             return CudaFastPathResult(
@@ -274,7 +273,7 @@ def run_cuda_fastpath(
     try:
         try:
             proc = subprocess.run(
-                video_cmd, capture_output=True, text=True, timeout=timeout_s,
+                video_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s,
             )
         except subprocess.TimeoutExpired:
             return CudaFastPathResult(
@@ -313,7 +312,7 @@ def run_cuda_fastpath(
             mux_cmd += ["-shortest", "-movflags", "+faststart", str(output_mp4)]
             try:
                 mux_proc = subprocess.run(
-                    mux_cmd, capture_output=True, text=True, timeout=120,
+                    mux_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
                 )
             except subprocess.TimeoutExpired:
                 return CudaFastPathResult(

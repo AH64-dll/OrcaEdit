@@ -98,7 +98,7 @@ def _install_chromium(node: str, directory: Path) -> None:
     """
     # --no-shell skips the separate headless build. render.cjs never uses it.
     command = [node, str(directory / 'node_modules/playwright-core/cli.js'), 'install', '--no-shell', 'chromium']
-    process = subprocess.Popen(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                encoding='utf-8', errors='replace')
     timer = threading.Timer(1800, process.kill)
     timer.start()
@@ -125,7 +125,7 @@ def main() -> None:
         raise SystemExit('Node.js and npm are required for optional Diffusion authoring')
     subprocess.run(
         [npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
-        cwd=worker_directory(), check=True, timeout=900,
+        stdin=subprocess.DEVNULL, cwd=worker_directory(), check=True, timeout=900,
     )
     print('Diffusion authoring worker installed')
     if args.graphics or args.chromium:
@@ -133,7 +133,7 @@ def main() -> None:
 
         directory = browser_directory()
         subprocess.run([npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
-                       cwd=directory, check=True, timeout=900)
+                       stdin=subprocess.DEVNULL, cwd=directory, check=True, timeout=900)
         applied = apply_dependency_patches(directory)
         for name in applied:
             print(f'Applied dependency patch {name}')

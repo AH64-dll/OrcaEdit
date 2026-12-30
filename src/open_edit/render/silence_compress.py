@@ -87,7 +87,7 @@ def _concat_ranges(
         else:
             cmd += ["-c", "copy", "-movflags", "+faststart"]
         cmd.append(str(output))
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     finally:
         list_path.unlink(missing_ok=True)
     if proc.returncode != 0:
@@ -116,7 +116,7 @@ def extract_audio(
         "-i", str(video_path), "-vn", *acodec_args,
         str(audio_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"audio extract failed: {proc.stderr.strip()}")
     return audio_path

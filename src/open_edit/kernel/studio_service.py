@@ -192,7 +192,7 @@ def commit_studio(project_path: str | Path, *, expected_revision: int, changes: 
                   ops: list[dict] | None = None, author: str = 'user',
                   request_id: str | None = None, label: str | None = None,
                   _status_changes: dict | None = None, _reverted_targets: list[str] | None = None,
-                  _preview: bool = False, _proposal_id: str | None = None) -> dict:
+                  _preview: bool = False, _proposal_id: str | None = None, _max_ops: int = 1000) -> dict:
     """Commit one reversible editing action.
 
     params={expected_revision, changes:[{kind,object_id,data}], ops:[], label?,request_id?}.
@@ -227,8 +227,8 @@ def commit_studio(project_path: str | Path, *, expected_revision: int, changes: 
     if actual != expected_revision:
         raise GraphRevisionConflict(expected_revision, actual)
     prepared = _prepare_changes(changes, project_path)
-    if ops is not None and (not isinstance(ops, list) or len(ops) > 1000):
-        raise ValueError('An editing batch supports at most 1000 operations')
+    if ops is not None and (not isinstance(ops, list) or len(ops) > _max_ops):
+        raise ValueError(f'An editing batch supports at most {_max_ops} operations')
     adapter = TypeAdapter(OperationUnion)
     operations = []
     before = {(o['kind'], o['object_id']): o['data'] for o in store.studio_snapshot()['objects']}
@@ -360,7 +360,7 @@ def commit_studio(project_path: str | Path, *, expected_revision: int, changes: 
                 source_duration = (resulting.graphics_documents[clip.document_id]['duration_sec'] if clip.document_id
                                    else assets[clip.asset_hash].duration_sec if clip.asset_hash in assets else None)
                 if source_duration and clip.out_point_sec > source_duration + 1e-6:
-                    raise ValueError('A trim cannot extend past the end of its source')
+                    raise ValueError(f'A trim cannot extend past the end of its source: it is {source_duration:.3f} s long, the clip ends at {clip.out_point_sec:.3f} s')
                 if clip.track_kind != track.kind:
                     raise ValueError('Move clips to a compatible video or audio track')
     receipt = {}

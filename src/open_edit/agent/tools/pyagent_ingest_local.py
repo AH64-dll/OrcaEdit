@@ -1,6 +1,6 @@
 """pyagent_ingest_local: ingest local media files into the project CAS.
 
-Paths must be absolute. Any readable local media file may be ingested;
+Relative paths start at the project folder. Any readable local media file may be ingested;
 symlinks are resolved before the source is copied into the project CAS.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ from open_edit.agent.tools._helpers import get_asset_store
 
 _MEDIA_SUFFIXES = {
     ".mp4", ".mkv", ".mov", ".webm", ".m4v",
-    ".mp3", ".wav", ".aac", ".flac", ".m4a",
+    ".mp3", ".wav", ".aac", ".flac", ".m4a", ".ogg", ".opus",
     ".jpg", ".jpeg", ".png", ".webp",
 }
 
@@ -24,7 +24,7 @@ def ingest_local(args: dict, project_path: str) -> dict[str, Any]:
 
     Args:
         args: {
-            "paths": list[str] (required) — absolute file paths,
+            "paths": list[str] (required) — file paths; relative ones start at the project,
             "transcribe": bool (optional, default True),
         }
         project_path: Open Edit project directory.
@@ -33,7 +33,7 @@ def ingest_local(args: dict, project_path: str) -> dict[str, Any]:
     if not isinstance(raw_paths, list) or not raw_paths:
         return {
             "status": "error",
-            "error": "paths must be a non-empty list of absolute file paths",
+            "error": "paths must be a non-empty list of file paths",
             "expected_keys": ["paths"],
         }
 
@@ -49,8 +49,7 @@ def ingest_local(args: dict, project_path: str) -> dict[str, Any]:
             continue
         path = Path(item).expanduser()
         if not path.is_absolute():
-            errors.append({"path": item, "error": "path must be absolute"})
-            continue
+            path = Path(project_path) / path
         if not path.is_file():
             errors.append({"path": item, "error": "file not found"})
             continue

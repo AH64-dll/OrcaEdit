@@ -60,7 +60,7 @@ def _system_fonts(characters: str) -> list[str]:
     charset = " ".join(f"{ord(character):x}" for character in characters)
     try:
         found = subprocess.run([fc_list, f":charset={charset}:scalable=true", "file"],
-                               capture_output=True, text=True, timeout=10).stdout
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     paths = sorted(line.rstrip().rstrip(":") for line in found.splitlines() if line.strip())

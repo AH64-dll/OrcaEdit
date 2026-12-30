@@ -67,7 +67,7 @@ def get_audio_levels(
     cmd += ["-f", "null", "-"]
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
         return AudioLevels(ok=False, in_sec=in_sec, out_sec=out_sec, rms_db=0.0, peak_db=0.0, error="ffmpeg timed out after 60s")
     if proc.returncode != 0:
@@ -142,7 +142,7 @@ def _has_audio_stream(video_path: str) -> bool:
             "-of", "default=noprint_wrappers=1:nokey=1",
             video_path,
         ],
-        capture_output=True, text=True, timeout=30,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
     )
     return bool((proc.stdout or "").strip())
 

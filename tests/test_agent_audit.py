@@ -83,9 +83,9 @@ def test_agent_contract_policies_are_distinct_and_complete():
 
 def test_mcp_direct_and_review_schemas_are_valid_json_schema():
     direct = adapters.mcp_tool_schemas()
-    assert len(direct) == 6
+    assert len(direct) == 9
     by_name = {s["name"]: s for s in direct}
-    assert {"query_project", "edit_project", "run_script", "trigger_render", "get_render_job", "cancel_render_job"} == set(by_name)
+    assert {"make_video", "look", "status", "query_project", "edit_project", "run_script", "trigger_render", "get_render_job", "cancel_render_job"} == set(by_name)
     assert "preview-chunks" in by_name["trigger_render"]["description"]
     assert "qc_report" in by_name["trigger_render"]["description"]
     assert "stale_revision" not in by_name["trigger_render"]["description"]
@@ -219,7 +219,7 @@ def test_timeline_ops_reject_invalid_values(project_dir: Path):
     assert "number" in add_clip({"asset_hash": "abc", "out_point_sec": True}, p)["error"]
     assert "out_point_sec must be > in_point_sec" in add_clip({"asset_hash": "abc", "in_point_sec": 3.0, "out_point_sec": 2.0}, p)["error"]
     assert "must be >= 0" in add_clip({"asset_hash": "abc", "position_sec": -1.0, "out_point_sec": 2.0}, p)["error"]
-    assert add_clip({"asset_hash": "", "out_point_sec": 2.0}, p)["expected_keys"] == ["asset_hash", "out_point_sec"]
+    assert add_clip({"asset_hash": "", "out_point_sec": 2.0}, p)["expected_keys"] == ["path"]
 
     assert "expected_keys" in trim_clip({}, p)
     assert "out_point_sec must be > in_point_sec" in trim_clip({"clip_id": "c1", "in_point_sec": 5.0, "out_point_sec": 5.0}, p)["error"]

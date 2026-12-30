@@ -56,7 +56,7 @@ def transition_overlay(spec: VisualTransition, paths: dict[str, str], cache: Pat
             result = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y',
                 '-i', str(layers[0]), '-i', str(layers[1]), '-filter_complex', filters, '-map', '[out]',
                 '-an', '-t', str(duration), '-r', f'{profile.frame_rate_num}/{profile.frame_rate_den}',
-                '-c:v', 'qtrle', '-pix_fmt', 'argb', str(rendered)], capture_output=True, timeout=120)
+                '-c:v', 'qtrle', '-pix_fmt', 'argb', str(rendered)], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
             if result.returncode:
                 raise ValueError('Visual transition check failed: ' + result.stderr.decode(errors='replace')[-1500:])
             from open_edit.storage.assets import _probe_media

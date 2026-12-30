@@ -82,7 +82,7 @@ def _sample_frame_stats(
             "-vf", f"fps={fps:.2f},signalstats,metadata=print:file=stats.txt",
             "-f", "null", "-",
         ]
-        subprocess.run(cmd, check=True, cwd=scratch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, cwd=scratch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         y_avgs: list[float] = []
         y_mins: list[float] = []
@@ -148,7 +148,7 @@ def _probe_duration(video: Path) -> float:
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(video),
-        ]).decode().strip()
+        ], stdin=subprocess.DEVNULL).decode().strip()
         return float(out)
     except Exception:
         return 10.0

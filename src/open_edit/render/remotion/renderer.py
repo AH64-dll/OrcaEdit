@@ -82,7 +82,7 @@ def probe_alpha_capability() -> bool:
                     "-c:v", "libvpx", "-pix_fmt", "yuva420p",
                     "-auto-alt-ref", "0", "-f", "webm", str(overlay_path),
                 ],
-                capture_output=True, timeout=8,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
             )
             if encode.returncode != 0 or not overlay_path.is_file():
                 return False
@@ -97,7 +97,7 @@ def probe_alpha_capability() -> bool:
                     "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24",
                     "pipe:1",
                 ],
-                capture_output=True, timeout=8,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
             )
             if composite.returncode != 0 or len(composite.stdout) < 3:
                 return False
@@ -262,7 +262,7 @@ class RemotionRunner:
             kwargs["start_new_session"] = True
 
         try:
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **kwargs)
         except FileNotFoundError as exc:
             raise RemotionRenderError(f"remotion binary not found: {exc}") from exc
 

@@ -16,6 +16,7 @@ from open_edit.ir.types import (
     RemoveClipOp,
     ReplaceClipSourceOp,
     SetAudioGainOp,
+    SetClipPropertiesOp,
     TrimClipOp,
     new_id,
 )
@@ -42,7 +43,7 @@ def _stale_revision_error(exc: GraphRevisionConflict) -> dict[str, Any]:
     }
 
 
-def _commit_clip_edit(args: dict, project_path: str, op, **details) -> dict:
+def _commit_clip_edit(args: dict, project_path: str, op, *more, **details) -> dict:
     """Guard both legacy single-operation calls and revision-aware clients."""
     from open_edit.kernel.edit_graph_service import open_store
     from open_edit.kernel.studio_service import commit_studio
@@ -52,7 +53,7 @@ def _commit_clip_edit(args: dict, project_path: str, op, **details) -> dict:
         revision = open_store(Path(project_path)).graph_revision()
     try:
         receipt = commit_studio(project_path, expected_revision=revision, changes=[],
-                                ops=[op.model_dump(mode="json")], author="ai")
+                                ops=[o.model_dump(mode="json") for o in (op, *more)], author="ai")
     except GraphRevisionConflict as exc:
         return _stale_revision_error(exc)
     except ValueError as exc:
@@ -104,81 +105,102 @@ def add_hyperframes_overlay(args: dict, project_path: str) -> dict[str, Any]:
     return _commit_clip_edit(args, project_path, op, overlay_id=overlay_id, engine="hyperframes")
 
 
+def _free_track(tracks, kind: str, start: float, end: float) -> str:
+    """The first sound track with room at this time. Pictures stay on the first picture track."""
+    fitting = [t for t in tracks if t.kind == kind and t.track_id != "video_graphics" and not t.track_id.startswith("auto-")]
+    if kind == "video":
+        return fitting[0].track_id if fitting else "v1"
+    for track in fitting:
+        if all(end <= c.position_sec + 1e-6 or start >= c.position_sec + c.out_point_sec - c.in_point_sec - 1e-6 for c in track.clips):
+            return track.track_id
+    used, number = {t.track_id for t in tracks}, 1
+    while f"a{number}" in used:
+        number += 1
+    return f"a{number}"
+
+
 @tool_result
 def add_clip(args: dict, project_path: str) -> dict[str, Any]:
-    """params: asset_hash, out_point_sec; track_id defaults to the first compatible track, track_kind='video'|'audio',
-    position_sec=0, in_point_sec=0. Returns the new clip_id. Times use source seconds
-    for in/out and timeline seconds for position.
+    """Put a file on the timeline. params: path (or asset_hash), position_sec=0, in_point_sec=0,
+    out_point_sec=end of the file, gain_db, track_id, label. in/out are source seconds, position is timeline seconds.
     """
-    raw_hash = args.get("asset_hash")
-    if not isinstance(raw_hash, str) or not raw_hash.strip():
-        return {
-            "status": "error",
-            "error": "asset_hash is required (non-empty string)",
-            "expected_keys": ["asset_hash", "out_point_sec"],
-        }
-    if args.get("out_point_sec") is None:
-        return {
-            "status": "error",
-            "error": "out_point_sec is required (exclusive source end in seconds)",
-            "expected_keys": ["asset_hash", "out_point_sec"],
-        }
-    asset_hash = raw_hash.strip()
-    track_kind = args.get("track_kind", "video")
-    if track_kind not in ("video", "audio"):
-        return {
-            "status": "error",
-            "error": f"invalid track_kind {track_kind!r}; expected 'video' or 'audio'",
-        }
-    position_sec, err = _finite_number(args.get("position_sec", 0.0), "position_sec")
-    if err:
-        return {"status": "error", "error": err}
-    in_point_sec, err = _finite_number(args.get("in_point_sec", 0.0), "in_point_sec")
-    if err:
-        return {"status": "error", "error": err}
-    out_point_sec, err = _finite_number(args.get("out_point_sec"), "out_point_sec")
-    if err:
-        return {"status": "error", "error": err}
-    assert position_sec is not None and in_point_sec is not None and out_point_sec is not None
-    if position_sec < 0 or in_point_sec < 0:
-        return {"status": "error", "error": "position_sec and in_point_sec must be >= 0"}
-    if out_point_sec <= in_point_sec:
-        return {"status": "error", "error": "out_point_sec must be > in_point_sec"}
-    # Reject unknown/truncated hashes up front: a bad hash used to surface
-    # only at render time as an opaque melt "failed to load producer" error.
-    from open_edit.storage.assets import list_assets_from_disk
-
     project_root = ProjectPaths.for_project(project_path).root
-    known = {a.asset_hash for a in list_assets_from_disk(project_root)}
-    if asset_hash not in known:
+    raw_hash, raw_path = args.get("asset_hash"), args.get("path")
+    if args.get("track_kind") not in (None, "video", "audio"):
         return {
             "status": "error",
-            "error": f"asset not found in project: {asset_hash[:24]}... "
-                     f"(get the exact hash from list_assets)",
+            "error": f"invalid track_kind {args['track_kind']!r}; expected 'video' or 'audio'",
         }
+    for key in ("position_sec", "in_point_sec", "out_point_sec", "gain_db"):
+        if args.get(key) is not None:
+            number, err = _finite_number(args[key], key)
+            if err:
+                return {"status": "error", "error": err}
+            if number < 0 and key in ("position_sec", "in_point_sec"):
+                return {"status": "error", "error": "position_sec and in_point_sec must be >= 0"}
+    if args.get("out_point_sec") is not None and args["out_point_sec"] <= (args.get("in_point_sec") or 0.0):
+        return {"status": "error", "error": "out_point_sec must be > in_point_sec"}
+    if raw_path:
+        if raw_hash:
+            return {"status": "error", "error": "give path or asset_hash, not both"}
+        source = Path(str(raw_path)).expanduser()
+        source = source if source.is_absolute() else project_root / source
+        if not source.is_file():
+            return {"status": "error", "error": f"file not found: {source}"}
+        from open_edit.kernel.timeline_sync import ingest_files
+
+        asset = ingest_files(project_root, [source.resolve()])[source.resolve()]
+    else:
+        if not isinstance(raw_hash, str) or not raw_hash.strip():
+            return {
+                "status": "error",
+                "error": "path is required: a media file (or asset_hash of an imported one)",
+                "expected_keys": ["path"],
+            }
+        from open_edit.storage.assets import list_assets_from_disk
+
+        # A bad hash used to surface only at render time as an opaque engine error.
+        wanted = raw_hash.strip()
+        found = [a for a in list_assets_from_disk(project_root) if a.asset_hash == wanted or (len(wanted) >= 8 and a.asset_hash.startswith(wanted))]
+        if len(found) != 1:
+            return {
+                "status": "error",
+                "error": f"asset not found in project: {wanted[:24]}... "
+                         f"(get the exact hash from list_assets, or pass path instead)",
+            }
+        asset = found[0]
+    track_kind = args.get("track_kind") or ("audio" if asset.type == "audio" else "video")
+    out_raw = args.get("out_point_sec")
+    if out_raw is None:
+        if not asset.duration_sec:
+            return {"status": "error", "error": "out_point_sec is required for a still picture: the seconds to show it",
+                    "expected_keys": ["out_point_sec"]}
+        out_raw = asset.duration_sec
+    values = {}
+    for key, raw in (("position_sec", args.get("position_sec", 0.0)), ("in_point_sec", args.get("in_point_sec", 0.0)),
+                     ("out_point_sec", out_raw), ("gain_db", args.get("gain_db") or 0.0)):
+        number, err = _finite_number(raw, key)
+        if err or number is None:
+            return {"status": "error", "error": err}
+        values[key] = number
+    gain_db = values.pop("gain_db")
+    if values["out_point_sec"] <= values["in_point_sec"]:
+        return {"status": "error", "error": f"in_point_sec is past the end of the file ({values['out_point_sec']:.2f} s)"}
     track_id = args.get("track_id")
-    if "track_id" not in args:
-        tracks = derive_timeline(load_project(project_path)).tracks
-        track_id = next(
-            (t.track_id for t in tracks if t.kind == track_kind and t.track_id != "video_graphics"),
-            "a1" if track_kind == "audio" else "v1",
-        )
+    if track_id is None:
+        start = values["position_sec"]
+        track_id = _free_track(derive_timeline(load_project(project_path)).tracks, track_kind, start,
+                               start + values["out_point_sec"] - values["in_point_sec"])
     if not isinstance(track_id, str) or not track_id.strip():
         return {"status": "error", "error": "track_id must be a non-empty string"}
-    clip_id = new_id()
-    op = AddClipOp(
-        edit_id=new_id(),
-        author="ai",
-        parent_id=None,
-        clip_id=clip_id,
-        asset_hash=asset_hash,
-        track_id=track_id.strip(),
-        track_kind=track_kind,
-        position_sec=position_sec,
-        in_point_sec=in_point_sec,
-        out_point_sec=out_point_sec,
-    )
-    return _commit_clip_edit(args, project_path, op, clip_id=op.clip_id)
+    op = AddClipOp(edit_id=new_id(), author="ai", parent_id=None, clip_id=new_id(), asset_hash=asset.asset_hash,
+                   track_id=track_id.strip(), track_kind=track_kind, **values)
+    more = []
+    if gain_db:
+        more.append(SetAudioGainOp(edit_id=new_id(), author="ai", clip_id=op.clip_id, gain_db=gain_db))
+    if args.get("label"):
+        more.append(SetClipPropertiesOp(edit_id=new_id(), author="ai", clip_id=op.clip_id, label=str(args["label"])))
+    return _commit_clip_edit(args, project_path, op, *more, clip_id=op.clip_id, track_id=op.track_id)
 
 
 @tool_result

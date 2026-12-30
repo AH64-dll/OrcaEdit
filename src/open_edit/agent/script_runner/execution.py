@@ -26,7 +26,7 @@ def execute_python(args: list[str], workdir: Path, timeout: int, *, env=None):
     """
     started = time.monotonic()
     proc = subprocess.Popen(
-        [sys.executable, *args], cwd=workdir, env=env,
+        [sys.executable, *args], stdin=subprocess.DEVNULL, cwd=workdir, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=os.name == "posix",
     )

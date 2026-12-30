@@ -336,7 +336,7 @@ def _run_subprocess_with_cancel(
     try:
         proc = subprocess.Popen(
             cmd,
-            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             shell=False,

@@ -20,7 +20,7 @@ _DECODERS = Semaphore(2)
 def _run(command, *, timeout):
     with _DECODERS:
         result = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *command],
-                                capture_output=True, timeout=timeout)
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     if result.returncode:
         raise ValueError('Cannot generate media visuals: ' + result.stderr.decode(errors='replace')[-1000:])
     return result.stdout.decode(errors='replace')

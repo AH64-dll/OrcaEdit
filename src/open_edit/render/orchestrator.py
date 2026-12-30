@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
+import json
 import logging
 import math
 import os
@@ -29,6 +30,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from open_edit.ir.types import Project, Timeline
+from open_edit.kernel import progress
 from open_edit.render.cache import RenderCache, canonical_json_hash, render_cache_key
 from open_edit.render.cuda_fastpath import (
     run_cuda_fastpath,
@@ -73,10 +75,13 @@ from open_edit.render.remotion.safety import render_reference_fingerprint
 from open_edit.render.snapshot_recorder import record_snapshot
 from open_edit.render.source_proxy import DEFAULT_SOURCE_PROXY_PROFILE
 from open_edit.render.source_repair import (
+    known_picture_scan,
     SOURCE_REPAIR_POLICY_VERSION,
     collect_source_baseline,
     repair_render_output,
 )
+from open_edit.render.stream_copy import enabled as stream_copy_enabled
+from open_edit.render.stream_copy import run_stream_copy
 from open_edit.render.timeline_plan import (
     EmissionProfile,
     build_render_plan,
@@ -195,7 +200,7 @@ def encode_audio_aac_cache(
             proc = subprocess.run(
                 ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(wav_path),
                  "-c:a", "aac", "-aac_coder", "fast", "-b:a", bitrate, str(pending)],
-                capture_output=True, text=True, timeout=timeout_s,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s,
             )
             if proc.returncode or not pending.is_file() or not pending.stat().st_size:
                 return False
@@ -393,6 +398,10 @@ def _gpu_decode_available() -> bool:
     return _gpu_decode_ok
 
 
+def _evidence_path(workdir: Path, cache_key: str) -> Path:
+    return Path(workdir) / "render_cache" / "evidence" / f"{hashlib.sha256(str(cache_key).encode()).hexdigest()[:32]}.json"
+
+
 def render_project(
     project_id: str,
     project_dir: Path,
@@ -506,6 +515,12 @@ def render_project(
     cache_lookup_t0 = time.monotonic()
     fingerprint = profile_fingerprint(profile, encoder_backend)
     fingerprint += "|direct-v2=1"
+    # An explicit quality request means "encode it like this"; otherwise an
+    # untouched picture is copied, which is faster and loses nothing.
+    copy_picture = (requested_emission_profile == "final" and stream_copy_enabled() and quality is None
+                    and not {"crf", "vb", "preset", "codec"} & set(overrides or {}))
+    if copy_picture:
+        fingerprint += "|copy-v1"
     source_proxy_profile_fingerprint = (
         DEFAULT_SOURCE_PROXY_PROFILE.fingerprint()
         if source_media_policy == "proxy"
@@ -640,6 +655,9 @@ def render_project(
                 frame_pull["fallback"] = "deliverable_cache_hit"
             diagnostics["repair_policy"]["reason"] = "deliverable_cache_hit"
             diagnostics["stages"] = recorder.stages
+            # Judge a reused file by the same evidence as when it was made.
+            with contextlib.suppress(OSError, ValueError):
+                diagnostics.update(json.loads(_evidence_path(workdir, cache_key).read_text(encoding="utf-8")))
             return RenderResult(
                 ok=True, output_path=str(cached), mode=mode,
                 profile=profile.model_dump(), duration_sec=timeline.duration_sec,
@@ -810,6 +828,7 @@ def render_project(
     if overlap_scan:
         source_baseline = {}
     elif whole_file_repair and repair_detect:
+        progress.report("checking the source picture", detail="once per file; remembered afterwards")
         source_baseline = collect_source_baseline(
             plan.melt_timeline, plan.asset_paths,
             cache_dir=workdir / "render_cache",
@@ -846,6 +865,7 @@ def render_project(
             dirty_uids=materialize_report.dirty_uids,
         )
     diagnostics["source_baseline"] = source_baseline
+    progress.report("preparing sound and picture", total=timeline.duration_sec)
 
     config = EmitterConfig(profile=profile.model_dump())
     hwaccel_on = resolve_backend(encoder_backend) == "gpu" and _gpu_decode_available()
@@ -1050,6 +1070,13 @@ def render_project(
             effective_cmds = dataclasses.replace(cmds, melt_audio_cmd=[], ffmpeg_cmd=ffmpeg_args)
 
         if not frame_pull_enabled:
+            if copy_picture:
+                copied = run_stream_copy(plan, profile, effective_cmds, melt_timeout, diagnostics)
+                if copied is not None:
+                    diagnostics["profile"]["encoder"] = "copy"
+                    diagnostics["picture_scan"] = known_picture_scan(
+                        plan.melt_timeline, plan.asset_paths, workdir / "render_cache", output_mp4)
+                    return copied
             if (requested_emission_profile in {"final", "review-artifact"}
                     and os.environ.get("ORCA_DIRECT_VIDEO", "1") == "1"):
                 from open_edit.render.direct_video import run_direct
@@ -1397,6 +1424,11 @@ def render_project(
         )
 
     cached_video = cache.put(cache_key, output_mp4)
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        evidence = _evidence_path(workdir, cache_key)
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        evidence.write_text(json.dumps({key: diagnostics[key] for key in ("source_baseline", "picture_scan", "picture_copy")
+                                        if diagnostics.get(key) is not None}), encoding="utf-8")
     # Write-back the audio mix for identical-graph reuse (skip when the wav
     # was already a cache hit).
     if not diagnostics.get("audio_cache", {}).get("hit") and cmds.audio_wav.is_file():

@@ -34,7 +34,7 @@ def parse_mlt_version(text: str) -> tuple[int, int, int] | None:
 def _melt_version_output(binary: str, mtime: float) -> str:
     """Run ``melt --version`` once per executable, refreshed when it changes."""
     try:
-        result = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=5)
+        result = subprocess.run([binary, '--version'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return ''
     return result.stdout if result.returncode == 0 else ''

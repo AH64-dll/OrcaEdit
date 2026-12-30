@@ -65,7 +65,7 @@ def detect_silence_spans(
         cmd += ["-t", f"{(end_sec - start_sec):.3f}"]
     cmd += ["-f", "null", "-"]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout)
     starts: list[float] = []
     spans: list[tuple[float, float]] = []
     for line in proc.stderr.splitlines():
@@ -96,6 +96,6 @@ def probe_duration(path: Path | str) -> float:
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(path),
         ],
-        text=True,
+        stdin=subprocess.DEVNULL, text=True,
     ).strip()
     return float(out)

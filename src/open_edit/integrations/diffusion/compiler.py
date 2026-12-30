@@ -57,7 +57,7 @@ def parse_and_compile(source: str, *, edits: list | None = None) -> dict:
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     subprocess.run(
                         ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
                     )
                 proc.kill()
             proc.communicate()

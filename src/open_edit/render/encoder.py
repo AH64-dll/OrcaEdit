@@ -267,7 +267,7 @@ def _probe_encoder(vcodec: str, extra: list[str]) -> bool:
         kwargs: dict = {"capture_output": True, "text": True, "timeout": 15}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        proc = subprocess.run(cmd, **kwargs)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, **kwargs)
     except (subprocess.TimeoutExpired, OSError):
         return False
     ok = proc.returncode == 0

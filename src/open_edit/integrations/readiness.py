@@ -13,7 +13,7 @@ from pathlib import Path
 def _probe(binary: str, mtime: float, args: tuple[str, ...]) -> str:
     """Bounded checks, refreshed when the executable changes after setup."""
     try:
-        result = subprocess.run([binary, *args], capture_output=True, text=True, timeout=3)
+        result = subprocess.run([binary, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
         return result.stdout if result.returncode == 0 else ''
     except (OSError, subprocess.SubprocessError):
         return ''
@@ -36,7 +36,7 @@ def _windows_playwright_chromium(node: str, package: str, registry_mtime: int, c
     try:
         result = subprocess.run(
             [node, '-e', "process.stdout.write(require(process.argv[1]).chromium.executablePath())", package],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', timeout=5, cwd=cwd,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', timeout=5, cwd=cwd,
         )
         return result.stdout.strip() if result.returncode == 0 else ''
     except (OSError, UnicodeError, subprocess.SubprocessError):

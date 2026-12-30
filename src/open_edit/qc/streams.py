@@ -48,7 +48,7 @@ def probe_streams(video_path: str) -> StreamsInfo:
                 "-show_entries", "format=duration",
                 "-of", "json", video_path,
             ],
-            capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return StreamsInfo(

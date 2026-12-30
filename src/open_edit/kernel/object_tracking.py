@@ -87,7 +87,7 @@ def _decode(path, start, duration, fps, width, height):
 
     result = subprocess.run(['ffmpeg', '-v', 'error', '-threads', '1', '-ss', str(max(0, start)),
         '-i', str(path), '-t', str(duration), '-an', '-vf', f'fps={fps},scale={width}:{height}',
-        '-threads', '1', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'], capture_output=True, timeout=30)
+        '-threads', '1', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     if result.returncode:
         raise ValueError('Video decoding failed: ' + result.stderr.decode(errors='replace')[-1000:])
     size = width * height * 3

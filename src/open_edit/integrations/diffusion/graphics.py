@@ -86,7 +86,7 @@ def stop_worker() -> None:
     elif proc.poll() is None:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         proc.kill()
 
 
@@ -98,7 +98,7 @@ def _worker(request: dict, scratch: Path, *, timeout: int = 180) -> dict:
     request_path.write_text(json.dumps({**request, 'scratch': str(scratch)}), encoding='utf-8')
     with tempfile.TemporaryFile() as output:
         _ACTIVE.process = subprocess.Popen([shutil.which('node'), str(browser_directory() / 'render.cjs'), str(request_path)],
-                                   stdout=output, stderr=subprocess.DEVNULL, start_new_session=os.name == 'posix')
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, start_new_session=os.name == 'posix')
         proc = _ACTIVE.process
         try:
             proc.wait(timeout=timeout)
@@ -132,7 +132,7 @@ def editor_bundle() -> bytes:
     if not graphics_ready():
         raise ValueError('Install the optional graphics compiler to use the live canvas')
     result = subprocess.run([shutil.which('node'), str(browser_directory() / 'bundle-editor.cjs')],
-                            capture_output=True, timeout=30)
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     if result.returncode or not result.stdout or len(result.stdout) > 8 * 1024 * 1024:
         raise ValueError('The interactive graphics runtime could not be built')
     return result.stdout
@@ -163,7 +163,7 @@ def compile_editor(project_path, *, source: str, expected_revision: int, edits: 
 def _encode(command: list[str], *, timeout: int, scratch: Path | None = None) -> subprocess.CompletedProcess:
     """Track FFmpeg like Chromium so cancellation also reaches a separate session."""
     with tempfile.TemporaryFile() as errors:
-        proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors,
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
                                 start_new_session=os.name == 'posix')
         _ACTIVE.process = proc
         try:
@@ -207,7 +207,7 @@ def _runtime_digest() -> str:
         digest.update(registry.read_bytes())
     custom_browser = os.environ.get('OPEN_EDIT_CHROMIUM')
     if custom_browser:
-        version = subprocess.run([custom_browser, '--version'], capture_output=True, timeout=10, check=True)
+        version = subprocess.run([custom_browser, '--version'], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)
         digest.update(custom_browser.encode())
         digest.update(version.stdout)
     return digest.hexdigest()
@@ -272,7 +272,7 @@ def materialize(project_path: str | Path, params: dict) -> dict:
     paths = ProjectPaths.for_project(project_path)
     document = inspect_source(params['source'])
     manifest = graphics_asset_manifest(project_path, document['assets'])
-    version = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
+    version = subprocess.run(['ffmpeg', '-version'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
     key = hashlib.sha256(json.dumps({'protocol': 1, **params, 'runtime': _runtime_digest(),
                                     'assets': document['assets'], 'ffmpeg': version}, sort_keys=True).encode()).hexdigest()
     cache = paths.root / '.open_edit/graphics'

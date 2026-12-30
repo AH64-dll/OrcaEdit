@@ -354,7 +354,7 @@ class MonitorReview:
                         "+faststart",
                         str(output),
                     ],
-                    capture_output=True,
+                    stdin=subprocess.DEVNULL, capture_output=True,
                     check=True,
                     timeout=10,
                 )
