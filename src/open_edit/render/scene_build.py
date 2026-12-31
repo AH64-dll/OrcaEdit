@@ -20,7 +20,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from open_edit.kernel import progress
+from open_edit.kernel import progress, small_files
 from open_edit.render.scene_page import HELPER, SceneError, ScenePage, find_chrome
 
 VERSION = "scene-2"
@@ -54,7 +54,7 @@ def _stamp(path: Path) -> list[int]:
 def _write(path: Path, data: Any) -> None:
     pending = path.with_suffix(f".{os.getpid()}.tmp")
     pending.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(pending, path)
+    small_files.replace(pending, path)
 
 
 class _Encoder:
@@ -83,7 +83,7 @@ class _Encoder:
         if self.process.wait() != 0:
             self.pending.unlink(missing_ok=True)
             raise SceneError(f"Could not save the drawn frames: {words[-300:] or 'encoder stopped'}")
-        os.replace(self.pending, self.target)
+        small_files.replace(self.pending, self.target)
 
     def abandon(self) -> None:
         self.process.kill()
@@ -136,7 +136,7 @@ def _join(pieces: list[Path], frames: list[int], fps: Fraction, target: Path) ->
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
         if done.returncode:
             raise SceneError(f"Could not join the drawn frames: {done.stderr.decode(errors='replace')[-300:]}")
-        os.replace(pending, target)
+        small_files.replace(pending, target)
     finally:
         listing.unlink(missing_ok=True)
         pending.unlink(missing_ok=True)

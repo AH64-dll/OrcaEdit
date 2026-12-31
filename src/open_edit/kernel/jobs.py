@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from open_edit.kernel import progress
+from open_edit.kernel import progress, small_files
 
 DONE = frozenset({"succeeded", "failed", "cancelled"})
 INTERRUPTED = "The work was interrupted, for example by a restart of the computer. Run it again; finished parts are kept."
@@ -36,14 +36,14 @@ def write(project_path: Path, job_id: str, /, **changes: Any) -> dict[str, Any]:
     path = _file(project_path, job_id)
     data: dict[str, Any] = {"job_id": job_id}
     with contextlib.suppress(OSError, ValueError):
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(small_files.read_text(path))
     if data.get("status") in DONE and changes.get("status") != data["status"]:
         return data  # a finished job never changes its result
     data.update(changes, updated=time.time())
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_suffix(f".{os.getpid()}.tmp")
     pending.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
-    os.replace(pending, path)
+    small_files.replace(pending, path)
     return data
 
 
@@ -69,6 +69,31 @@ def start(project_path: Path, kind: str, args: dict[str, Any]) -> str:
 _CHILDREN: dict[str, subprocess.Popen] = {}  # so finished children are collected, not left as zombies
 
 
+def _windows_start(pid: int) -> float | None:
+    """When the running program ``pid`` started, or None if there is no such program."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code, times = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+            return None
+        if not kernel.GetProcessTimes(handle, *map(ctypes.byref, times)):
+            return None
+        return ((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime) / 1e7 - 11644473600
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _alive(job_id: str, pid: int | None, created: float) -> bool:
     child = _CHILDREN.get(job_id)
     if child is not None:
@@ -79,7 +104,9 @@ def _alive(job_id: str, pid: int | None, created: float) -> bool:
     if not pid:
         return time.time() - created < 30  # just started by another process
     if os.name != "posix":
-        return True  # Windows gives no cheap answer; the worker records its own failures
+        started = _windows_start(pid)
+        # After a restart, another program can have the same number. The worker starts right after its job.
+        return started is not None and created - 5 < started < created + 120
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -97,13 +124,13 @@ def _alive(job_id: str, pid: int | None, created: float) -> bool:
 def read(project_path: Path, job_id: str) -> dict[str, Any] | None:
     """The job as it is now, including its progress."""
     try:
-        data = json.loads(_file(project_path, job_id).read_text(encoding="utf-8"))
+        data = json.loads(small_files.read_text(_file(project_path, job_id)))
     except (OSError, ValueError):
         return None
     if data["status"] not in DONE and not _alive(job_id, data.get("pid"), data["created"]):
         time.sleep(0.05)
         with contextlib.suppress(OSError, ValueError):
-            data = json.loads(_file(project_path, job_id).read_text(encoding="utf-8"))
+            data = json.loads(small_files.read_text(_file(project_path, job_id)))
         if data["status"] not in DONE:
             tail = ""
             with contextlib.suppress(OSError):

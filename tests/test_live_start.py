@@ -140,7 +140,7 @@ def test_upper_video_is_on_every_frame_of_its_window(way, grey_steps, tmp_path):
             layer = OverlayClip(position_sec=first / 30, duration_sec=count / 30, media_path=grey_steps, alpha=False,
                                 in_point_sec=0 if bounds is None else 10 / 30, half_open=bounds is not None)
             shift = 0 if bounds is None else 10
-            base = ["-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r=30:d={total / 30},format=yuv420p"]
+            base = ["-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r=30:d={total / 30},format=yuv420p,setparams=range=tv:colorspace=bt709"]
             if way == "live":
                 from open_edit.render.live_monitor import _live_layers
 

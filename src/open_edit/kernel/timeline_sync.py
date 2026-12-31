@@ -32,6 +32,7 @@ from open_edit.ir.types import (
     Timeline,
     new_id,
 )
+from open_edit.kernel import small_files
 from open_edit.storage.assets import AssetStore
 
 ROLES = {"voice": "Voice", "music": "Music", "sounds": "Sound"}
@@ -210,7 +211,7 @@ def ingest_files(project_path: Path, paths: list[Path], *, provider: str = "") -
         with suppress(OSError):
             pending = index_path.with_suffix(f".{os.getpid()}.tmp")
             pending.write_text(json.dumps({**index, **fresh}), encoding="utf-8")
-            os.replace(pending, index_path)
+            small_files.replace(pending, index_path)
     return {path: asset for path, asset, _entry in done}
 
 

@@ -1,13 +1,16 @@
 """Tests for Rust WGSL GPU color-grading, GPU caption offload, and direct FFmpeg live audio."""
 from __future__ import annotations
 
+import json
 import subprocess as sp
 import sys
+from pathlib import Path
 
 import pytest
 
 from open_edit.desktop import Session, commit_studio
 from open_edit.ir.types import Effect
+from open_edit.render import live_start
 from open_edit.render.live_monitor import _extract_gpu_grade
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows live monitor pipeline")
@@ -41,6 +44,16 @@ def test_extract_gpu_grade_handles_colorbalance_and_rejects_curves():
     assert _extract_gpu_grade([
         Effect(effect_id="e3", effect_type="grade_curves", params={"master": "0/0 0.5/0.6 1/1"}),
     ]) is None
+
+
+def _recipe(plan):
+    """What live_start.py is told to do: these timelines have more than one clip or a gap."""
+    return json.loads(Path(plan["args_after"][0]).read_text(encoding="utf-8"))
+
+
+def _filters(plan):
+    recipe = _recipe(plan)
+    return " ".join(live_start.picture_args(recipe, 0, recipe["total"]))
 
 
 @pytest.mark.asyncio
@@ -94,8 +107,7 @@ async def test_gpu_shader_offloads_grade_and_captions(tmp_path):
         ff = plan["ffmpeg_live"]
         assert ff["pix_fmt"] == "nv12"
         assert ff["captions_baked"] is False
-        fc_idx = ff["args_after"].index("-filter_complex")
-        fc = ff["args_after"][fc_idx + 1]
+        fc = _filters(ff)
         assert "lutyuv=" not in fc
         assert "eq=" not in fc
         assert "overlay" not in fc
@@ -103,7 +115,7 @@ async def test_gpu_shader_offloads_grade_and_captions(tmp_path):
         # Direct FFmpeg audio plan present (bypasses melt startup).
         assert "ffmpeg_audio" in plan
         assert plan["ffmpeg_audio"]["bin"] == ff["bin"]
-        assert "pcm_s16le" in plan["ffmpeg_audio"]["args_after"]
+        assert _recipe(plan["ffmpeg_audio"])["kind"] == "sound"
     finally:
         await s.service.shutdown()
 
@@ -157,8 +169,7 @@ async def test_gpu_shader_env_toggle_and_multiclip_spans(tmp_path, monkeypatch):
         monkeypatch.setenv("ORCA_LIVE_GPU_SHADER", "0")
         res2 = await s.request({"action": "preview", "revision": rev, "live": True})
         assert "gpu_grades" not in res2["live"]
-        fc_idx = res2["live"]["ffmpeg_live"]["args_after"].index("-filter_complex")
-        fc = res2["live"]["ffmpeg_live"]["args_after"][fc_idx + 1]
+        fc = _filters(res2["live"]["ffmpeg_live"])
         assert "lutyuv=" in fc and "eq=saturation=" in fc
     finally:
         await s.service.shutdown()

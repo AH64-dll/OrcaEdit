@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from open_edit.kernel import small_files
 from open_edit.qc.black_frames import (
     DEFAULT_BLACK_MIN_SEC,
     DEFAULT_BLACK_THRESHOLD,
@@ -113,7 +114,7 @@ def cached_scan(asset_hash: str, path: str | Path, duration: float, cache_dir: s
         store.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=store.parent, prefix=".scan-", delete=False, encoding="utf-8") as handle:
             json.dump(result, handle)
-        os.replace(handle.name, store)
+        small_files.replace(handle.name, store)
     except OSError:
         pass
     return result

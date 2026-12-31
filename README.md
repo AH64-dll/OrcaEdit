@@ -34,7 +34,7 @@ open_edit do status
 
 ## Linux x86-64 setup
 
-The prepared local checkout is ready to launch. For a fresh extraction, install `uv`, FFmpeg with libx264, FFprobe, MLT 7 with `melt`, and GStreamer with H.264/AAC playback support. Use a graphical session with a working file chooser. The prebuilt executable requires glibc 2.43 or newer. From the extracted folder, run:
+The prepared local checkout is ready to launch. For a fresh extraction, install `uv`, FFmpeg with libx264, FFprobe, MLT 7 with `melt`, and GStreamer with H.264/AAC playback support. Use a graphical session with a working file chooser. The prebuilt executable requires glibc 2.39 or newer. From the extracted folder, run:
 
 ```sh
 ./scripts/build-linux.sh --prebuilt --menu

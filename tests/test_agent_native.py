@@ -17,12 +17,13 @@ from pathlib import Path
 
 import pytest
 
-from open_edit.kernel import jobs
+from open_edit.kernel import jobs, progress
 from open_edit.kernel.edit_graph_service import initialise_project, open_store
 from open_edit.kernel.look import LookError, look
 from open_edit.kernel.pillar_tools import describe_capability, dispatch_edit
 from open_edit.kernel.timeline_sync import SpecError, sync_timeline
 from open_edit.mcp import adapters, review_profile
+from open_edit.render.cache import render_cache_key
 from open_edit.render.scene_page import find_chrome
 
 needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs FFmpeg")
@@ -51,8 +52,10 @@ def tone(path: Path, seconds: float = 0.5) -> Path:
 
 @pytest.fixture()
 def project(tmp_path: Path) -> Path:
-    initialise_project(tmp_path)
-    return tmp_path
+    folder = tmp_path / "مشروع أول"  # real folders have spaces and letters of every language
+    folder.mkdir()
+    initialise_project(folder)
+    return folder
 
 
 def call(project: Path, tool: str, **arguments):
@@ -166,7 +169,7 @@ def test_untouched_picture_is_copied_and_reuse_is_judged_the_same(project: Path)
     assert again["check"]["notes"] == made["check"]["notes"]
 
     state = call(project, "status")
-    assert state["last_export"]["up_to_date"] and state["last_export"]["file"].endswith("out/video.mp4")
+    assert state["last_export"]["up_to_date"] and Path(state["last_export"]["file"]) == project / "out/video.mp4"
     call(project, "make_video", spec={**spec, "sounds": []}, render=False, wait_sec=60)
     assert call(project, "status")["last_export"]["up_to_date"] is False
 
@@ -308,12 +311,31 @@ def test_work_goes_on_after_the_caller_is_gone(project: Path):
     assert (project / "late.mp4").is_file()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="uses POSIX processes")
-def test_a_dead_worker_is_reported_and_a_running_one_can_be_stopped(project: Path):
-    jobs.write(project, "make-dead", kind="make", args={}, status="running", created=time.time() - 60, pid=2**22 + 12345)
+def test_stored_file_names_leave_room_for_windows_paths():
+    """Windows allows 260 characters for a whole path; these names once took 180 of them."""
+    long = render_cache_key("a" * 64, "1080p30_custom_1920x1080@30/1_q=standard_color=rec709-v1", "cuts=4|hyperframes=none|studio=" + "b" * 64)
+    other = render_cache_key("a" * 64, "1080p30_custom_1920x1080@30/1_q=standard_color=rec709-v1", "cuts=5|hyperframes=none|studio=" + "b" * 64)
+    assert len(long) <= 72 and long != other
+    assert render_cache_key("graph", "final") == "graph_final"
+
+
+@needs_ffmpeg
+def test_progress_is_reported_in_any_folder(project: Path):
+    target = progress.progress_file(project, "job-1")
+    film(project / "a.mp4", 1)
+    ffmpeg(*progress.ffmpeg_args("Exporting", 1, path=target), "-i", str(project / "a.mp4"), "-f", "null", "-")
+    assert progress.read(project, "job-1")["percent"] > 90
+
+
+def test_a_dead_worker_is_reported_on_every_system(project: Path):
+    jobs.write(project, "make-dead", kind="make", args={}, status="running", created=time.time() - 60, pid=2**22 + 12344)
     assert jobs.read(project, "make-dead")["status"] == "failed"
-    jobs.write(project, "make-other", kind="make", args={}, status="running", created=time.time() - 60, pid=os.getpid())
+    jobs.write(project, "make-other", kind="make", args={}, status="running", created=time.time() - 90000, pid=os.getpid())
     assert jobs.read(project, "make-other")["status"] == "failed", "another program with the same number is not the job"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX processes")
+def test_a_running_worker_can_be_stopped(project: Path):
     sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "make-live"], start_new_session=True)
     try:
         jobs.write(project, "make-live", kind="make", args={}, status="running", created=time.time(), pid=sleeper.pid)

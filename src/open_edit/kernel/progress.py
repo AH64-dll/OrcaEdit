@@ -13,6 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from open_edit.kernel import small_files
+
 ENV = "ORCA_PROGRESS_FILE"
 
 
@@ -25,7 +27,7 @@ def _write(path: Path, data: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         pending = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         pending.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(pending, path)
+        small_files.replace(pending, path, seconds=0.5)
 
 
 def _target(path: str | Path | None) -> Path | None:
@@ -41,7 +43,7 @@ def report(stage: str, *, done: float | None = None, total: float | None = None,
         return
     now, previous = time.time(), {}
     with suppress(OSError, ValueError):
-        previous = json.loads(target.read_text(encoding="utf-8"))
+        previous = json.loads(small_files.read_text(target))
     same = previous.get("stage") == stage
     _write(target, {
         "stage": stage, "detail": detail, "done": done, "total": total, "pid": os.getpid(),
@@ -60,7 +62,8 @@ def ffmpeg_args(stage: str, total_sec: float, *, detail: str = "", path: str | P
         target.parent.mkdir(parents=True, exist_ok=True)
         log.write_text("", encoding="utf-8")
     report(stage, done=0, total=total_sec, detail=detail, path=target)
-    return ["-stats_period", "0.5", "-progress", log.as_uri()]
+    # Not a file:// address: FFmpeg would take "///C:" and "%20" for real parts of the name.
+    return ["-stats_period", "0.5", "-progress", f"file:{log.as_posix()}"]
 
 
 def _ffmpeg_position(target: Path) -> tuple[float | None, str]:
@@ -83,7 +86,7 @@ def read(project_path: str | Path, job_id: str) -> dict[str, Any] | None:
     """Human-ready snapshot: ``{stage, percent, elapsed_sec, left_sec, detail}``."""
     target = progress_file(project_path, job_id)
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = json.loads(small_files.read_text(target))
     except (OSError, ValueError):
         return None
     now = time.time()

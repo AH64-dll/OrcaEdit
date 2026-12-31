@@ -18,7 +18,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from open_edit.kernel import progress
+from open_edit.kernel import progress, small_files
 from open_edit.kernel.timeline_sync import (
     SpecError,
     load_spec,
@@ -36,7 +36,10 @@ def publish(made: Path, target: Path) -> Path:
     pending = target.with_name(f".{target.name}.{os.getpid()}.part")
     try:
         shutil.copyfile(made, pending)
-        os.replace(pending, target)
+        small_files.replace(pending, target)
+    except PermissionError as exc:
+        raise PermissionError(f"Could not replace {target.name}. If it is open in another program, such as a video player, "
+                              "close it and run this again; finished parts are kept.") from exc
     finally:
         pending.unlink(missing_ok=True)
     return target

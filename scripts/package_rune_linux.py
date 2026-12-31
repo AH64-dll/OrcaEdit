@@ -24,6 +24,7 @@ def main() -> None:
     out.parent.mkdir(exist_ok=True)
     paths = [
         "README.md",
+        "CHANGELOG.md",
         "LICENSE",
         "Start-Orca-Rune",
         "pyproject.toml",

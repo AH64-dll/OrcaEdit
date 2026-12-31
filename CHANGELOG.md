@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.6.2+orca.rune.7
+
+Ready-made packages for Windows and Linux with everything from 1.6.0 and 1.6.1, checked with the
+FFmpeg 9 that the Windows setup installs.
+
+### Fixed
+
+- **Windows:** exports could fail because stored file names were too long for a Windows path.
+- **Windows:** a build could stop when two programs used the same small status file at the same moment.
+- **Windows:** a build that was interrupted by a crash or restart was shown as running forever.
+- Exports with progress failed in project folders with spaces or non-English letters in the name.
+- If the finished video is open in a player on Windows, the message now says to close it.
+
 ## 1.6.1+orca.rune.6
 
 The live preview is quick everywhere in a cut video. Only Python files changed, so the desktop

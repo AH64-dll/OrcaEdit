@@ -20,6 +20,7 @@ from typing import Any
 
 from PIL import Image
 
+from open_edit.kernel import small_files
 from open_edit.render.pipe_builder import frame_window
 from open_edit.render.direct_video import (
     _build_overlay_graph,
@@ -254,7 +255,7 @@ def _started_plan(recipe: dict[str, Any], folder: Path, start: str) -> dict[str,
     if not path.is_file():
         pending = path.with_suffix(f".{os.getpid()}.tmp")
         pending.write_text(text, encoding="utf-8")
-        os.replace(pending, path)
+        small_files.replace(pending, path)
     return {
         # The base interpreter: the one in a virtual environment starts it as a second process on Windows.
         "bin": getattr(sys, "_base_executable", None) or sys.executable,
