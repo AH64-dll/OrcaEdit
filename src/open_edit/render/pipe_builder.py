@@ -73,6 +73,17 @@ def _size(profile: RenderProfile) -> str:
     return f"{profile.width}x{profile.height}"
 
 
+def frame_window(first: int, stop: int, fps: float) -> str:
+    """Filter ``enable`` text for timeline frames ``first`` to ``stop`` (not included).
+
+    For a layer that is itself a video this has to be written in seconds: FFmpeg
+    also asks the question when it reads a frame of the *layer*, and there ``n``
+    counts the layer's own frames. A window in ``n`` then switched the layer off
+    on many frames inside the window. The limits lie between two frames.
+    """
+    return f"gte(t,{(first - 0.5) / fps:.6f})*lt(t,{(stop - 0.5) / fps:.6f})"
+
+
 def overlay_filter_chain(
     overlays: list[OverlayInput], width: int, height: int,
     *, first_overlay_input: int = 2, fps: float | None = None,
@@ -105,7 +116,8 @@ def overlay_filter_chain(
         if fps:
             first = math.ceil(ov.position_sec * fps - 1e-8)
             stop = math.ceil(end * fps - 1e-8)
-            window = f"gte(n,{first})*lt(n,{stop})"
+            still = getattr(ov, 'still', False)
+            window = f"gte(n,{first})*lt(n,{stop})" if still else frame_window(first, stop, fps)
         else:
             window = f"gte(t,{ov.position_sec})*lt(t,{end})"
         out_label = f"[v{i}]" if i < len(overlays) else "[vout]"
@@ -164,15 +176,17 @@ def overlay_filter_chain(
             filters.append(
                 f"[{ov_input}:v]{trim}scale={width}:{height},"
                 f"scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,"
-                f"setpts=PTS-STARTPTS+{ov.position_sec}/TB[ov{i}]"
+                f"setpts=PTS-STARTPTS+round({ov.position_sec}/TB)[ov{i}]"
             )
         else:
             filters.append(
                 f"[{ov_input}:v]{trim}scale={width}:{height},"
                 f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
-                f"setpts=PTS-STARTPTS+{ov.position_sec}/TB[ov{i}]"
+                f"setpts=PTS-STARTPTS+round({ov.position_sec}/TB)[ov{i}]"
             )
-        if source_start_frame is not None and source_end_frame is not None:
+        if fps:
+            enable = window
+        elif source_start_frame is not None and source_end_frame is not None:
             enable = f'between(n,{source_start_frame},{source_end_frame - 1})'
         elif getattr(ov, 'still', False) or getattr(ov, 'half_open', False):
             enable = window

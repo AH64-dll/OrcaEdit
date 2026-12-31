@@ -22,8 +22,10 @@ from pathlib import Path
 from typing import Any
 
 from open_edit.kernel import progress
+from open_edit.render.emitter import settle_start
 from open_edit.render.hw_accel import resolve_gpu_ffmpeg
 from open_edit.render.melt_runner import PipeResult
+from open_edit.render.pipe_builder import frame_window
 from open_edit.storage.assets import AssetStore
 
 _AUDIO_ONLY_EFFECTS = frozenset({
@@ -374,6 +376,7 @@ def _plan_direct_segments(timeline, paths, profile, *, limit: int = 48):
     segments: list[dict[str, Any]] = []
     probed: dict[str, dict[str, Any]] = {}
     cursor = 0
+    previous_end = 0.0
     clip_count = 0
 
     for clip in visible_clips:
@@ -395,9 +398,10 @@ def _plan_direct_segments(timeline, paths, profile, *, limit: int = 48):
             probed[path] = info
         info = probed[path]
 
-        start_frame = round(clip.position_sec * fps_f)
         clip_dur = clip.out_point_sec - clip.in_point_sec
+        start_frame = settle_start(round(clip.position_sec * fps_f), cursor, clip.position_sec, previous_end)
         end_frame = round((clip.position_sec + clip_dur) * fps_f)
+        previous_end = clip.position_sec + clip_dur
         count = max(1, end_frame - start_frame)
         if clip.in_point_sec < -1e-6 or clip_dur <= 0:
             return None
@@ -562,18 +566,16 @@ def _build_overlay_graph(
             extra_inputs.extend(["-i", str(ov.media_path)])
             if source_start_frame is not None and source_end_frame is not None:
                 trim = f"trim=start_frame={source_start_frame}:end_frame={source_end_frame},"
-                enable = f"between(n,{source_start_frame},{source_end_frame - 1})"
             else:
                 trim = f"trim=start={source_in}:duration={ov.duration_sec}," if source_in else ""
-                enable = window if getattr(ov, "half_open", False) else f"between(t,{ov.position_sec:.3f},{end:.3f})"
             pix = "yuva420p" if ov.alpha else "yuv420p"
             filters.append(
                 f"[{inp_idx}:v]{trim}fps={fps_str},scale={w}:{h}:flags=bicubic,"
                 f"scale=out_color_matrix=bt709:out_range=tv,format={pix},"
-                f"setpts=PTS-STARTPTS+{ov.position_sec}/TB[sub{i}]"
+                f"setpts=PTS-STARTPTS+round({ov.position_sec}/TB)[sub{i}]"
             )
             filters.append(
-                f"{last}[sub{i}]overlay=0:0:format=yuv420:eof_action=pass:enable='{enable}'{out_label}"
+                f"{last}[sub{i}]overlay=0:0:format=yuv420:eof_action=pass:enable='{frame_window(first, stop, fps_f)}'{out_label}"
             )
         last = out_label
 
@@ -698,10 +700,12 @@ def _plan_direct_audio(timeline, paths: dict[str, str], fps: Fraction, total_fra
         ordered = sorted(track.clips, key=lambda c: c.position_sec)
         pieces = []
         cursor = 0
+        previous_end = 0.0
         for idx, clip in enumerate(ordered):
-            start_frame = round(clip.position_sec * fps_f)
             clip_dur_raw = clip.out_point_sec - clip.in_point_sec
+            start_frame = settle_start(round(clip.position_sec * fps_f), cursor, clip.position_sec, previous_end)
             end_frame = round((clip.position_sec + clip_dur_raw) * fps_f)
+            previous_end = clip.position_sec + clip_dur_raw
             count = max(1, end_frame - start_frame)
             if start_frame < cursor:
                 return None

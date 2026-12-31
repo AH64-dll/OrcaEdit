@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.6.1+orca.rune.6
+
+The live preview is quick everywhere in a cut video. Only Python files changed, so the desktop
+program from an earlier version works with them.
+
+### Faster
+
+- The live preview opens only the clips that are needed from the playhead on, and prepares the next
+  ones while it plays. Before, it decoded everything in front of the playhead first, and gave up
+  after six seconds. This covers cuts, gaps, stills, mixed frame rates, upper video tracks, captions and sound.
+- The live preview is no longer limited to 48 cuts.
+- A cut that falls between two frames no longer switches the preview and the export to the slow engine.
+
+### Fixed
+
+- An upper video clip with an effect was missing from many frames, in the export and in the preview.
+- An upper video could start one frame early or late, or stay one frame too long.
+- A cut in the middle of a frame moved everything after it by one frame in some exports.
+
 ## 1.6.0+orca.rune.5
 
 This version is about working with Orca through an agent (MCP). The desktop

@@ -10,16 +10,20 @@ from __future__ import annotations
 
 from functools import lru_cache
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import shutil
+import sys
 from typing import Any
 
 from PIL import Image
 
+from open_edit.render.pipe_builder import frame_window
 from open_edit.render.direct_video import (
     _build_overlay_graph,
+    _caption_bbox,
     _plan_direct_audio,
     _plan_direct_segments,
     _video_effects,
@@ -187,7 +191,7 @@ def _max_overlapping_captions(masks: list[dict[str, Any]]) -> int:
     return peak
 
 
-def _build_ffmpeg_audio_plan(plan, fps, total_frames: int, ffmpeg_bin: str) -> dict | None:
+def _build_ffmpeg_audio_plan(plan, fps, total_frames: int, ffmpeg_bin: str, folder: Path) -> dict | None:
     """Build a fast direct FFmpeg PCM s16le 48kHz stereo audio streaming plan."""
     if os.environ.get("ORCA_LIVE_FFMPEG_AUDIO", "1").strip().lower() in {"0", "false", "no"}:
         return None
@@ -228,70 +232,87 @@ def _build_ffmpeg_audio_plan(plan, fps, total_frames: int, ffmpeg_bin: str) -> d
                 "args_after": args_after,
             }
 
-    # General multi-clip / multi-track audio graph trimmed at timeline __ORCA_START_SEC__.
-    args_before = ["-nostdin", "-loglevel", "error"]
-    args_after = []
-    filters: list[str] = []
-    input_idx = 0
-    track_labels: list[str] = []
-    for ti, pieces in enumerate(tracks):
-        piece_labels: list[str] = []
-        for pi, piece in enumerate(pieces):
-            plabel = f"[at{ti}p{pi}]"
-            if piece["kind"] == "silence":
-                filters.append(
-                    f"anullsrc=r=48000:cl=stereo:d={piece['dur']:.9f},"
-                    f"atrim=duration={piece['dur']:.9f},asetpts=PTS-STARTPTS{plabel}"
-                )
-            else:
-                if piece["in_sec"] > 0:
-                    args_after += ["-ss", f"{piece['in_sec']:.9f}"]
-                args_after += ["-i", piece["path"]]
-                ain = input_idx
-                input_idx += 1
-                achain = [
-                    f"atrim=duration={piece['dur']:.9f}",
-                    "asetpts=PTS-STARTPTS",
-                    "aresample=48000:async=1:first_pts=0",
-                    "aformat=sample_rates=48000:channel_layouts=stereo",
-                    *piece["filters"],
-                ]
-                filters.append(f"[{ain}:a:0]{','.join(achain)}{plabel}")
-            piece_labels.append(plabel)
-        tlabel = f"[atrk{ti}]"
-        if len(piece_labels) == 1:
-            filters.append(f"{piece_labels[0]}anull{tlabel}")
-        else:
-            filters.append(f"{''.join(piece_labels)}concat=n={len(piece_labels)}:v=0:a=1{tlabel}")
-        track_labels.append(tlabel)
+    # Several clips or tracks: open only what sounds from the requested moment on.
+    pieces = []
+    for track in tracks:
+        at = 0.0
+        for piece in track:
+            if piece["kind"] == "clip":
+                first = round(at * 48000)
+                pieces.append({"path": piece["path"], "first": first, "samples": round((at + piece["dur"]) * 48000) - first,
+                               "in_sec": piece["in_sec"], "filters": piece["filters"]})
+            at += piece["dur"]
+    pieces.sort(key=lambda p: p["first"])
+    recipe = {"kind": "sound", "bin": ffmpeg_bin, "total": round(total_dur * 48000), "pieces": pieces}
+    return _started_plan(recipe, folder, "__ORCA_START_SEC__")
 
-    if len(track_labels) == 1:
-        mixed = track_labels[0]
-    else:
-        filters.append(
-            f"{''.join(track_labels)}amix=inputs={len(track_labels)}:duration=longest:normalize=0[amixout]"
-        )
-        mixed = "[amixout]"
-    filters.append(
-        f"{mixed}atrim=start=__ORCA_START_SEC__:end={total_dur:.6f},asetpts=PTS-STARTPTS[liveaudio]"
-    )
+
+def _started_plan(recipe: dict[str, Any], folder: Path, start: str) -> dict[str, Any]:
+    """A plan that ``live_start.py`` carries out. The same recipe always gives the same plan."""
+    text = json.dumps(recipe, sort_keys=True)
+    path = Path(folder) / f"live-{hashlib.sha256(text.encode()).hexdigest()[:32]}.json"
+    if not path.is_file():
+        pending = path.with_suffix(f".{os.getpid()}.tmp")
+        pending.write_text(text, encoding="utf-8")
+        os.replace(pending, path)
     return {
-        "bin": ffmpeg_bin,
+        # The base interpreter: the one in a virtual environment starts it as a second process on Windows.
+        "bin": getattr(sys, "_base_executable", None) or sys.executable,
         "seek_mode": "trim",
         "base_in_sec": 0.0,
-        "args_before": args_before,
-        "args_after": args_after + [
-            "-filter_complex", ";".join(filters),
-            "-map", "[liveaudio]",
-            "-vn", "-ar", "48000", "-ac", "2",
-            "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
-        ],
+        "args_before": ["-I", "-S", str(Path(__file__).with_name("live_start.py"))],
+        "args_after": [str(path), start, "pipe:1"],
     }
+
+
+def _live_layers(overlays, fps, w: int, h: int) -> list[dict[str, Any]] | None:
+    """Captions, upper video tracks and graphics, in the form ``live_start.py`` reads."""
+    layers = []
+    for ov in overlays:
+        if getattr(ov, "blur_under", False) or getattr(ov, "region_effect", None):
+            return None
+        end = ov.position_sec + ov.duration_sec
+        first, stop = (math.ceil(sec * float(fps) - 1e-8) for sec in (ov.position_sec, end))
+        window = f"gte(n,{first})*lt(n,{stop})"
+        layer = {"path": str(ov.media_path), "first": first, "stop": stop, "shown": window, "still": bool(ov.still), "at": [0, 0]}
+        colour = "scale=out_color_matrix=bt709:out_range=tv,format="
+        if ov.still and ov.label.startswith("caption:"):
+            box = _caption_bbox(ov.media_path, w, h)
+            if not box:
+                return None
+            x, y, r, b = box
+            layer.update(at=[x, y], chain=f"crop={r - x}:{b - y}:{x}:{y},{colour}yuva420p")
+        elif ov.still:
+            layer["chain"] = f"scale={w}:{h}:flags=bicubic,{colour}yuva420p"
+        else:
+            rate = f"{fps.numerator}/{fps.denominator}" if fps.denominator != 1 else str(fps.numerator)
+            bounds = (getattr(ov, "source_start_frame", None), getattr(ov, "source_end_frame", None))
+            frames = list(bounds) if None not in bounds else None
+            layer.update(shown=frame_window(first, stop, float(fps)), frames=frames, in_sec=float(getattr(ov, "in_point_sec", 0.0)), position_sec=float(ov.position_sec),
+                         duration_sec=float(ov.duration_sec),
+                         chain=f"fps={rate},scale={w}:{h}:flags=bicubic,{colour}{'yuva420p' if ov.alpha else 'yuv420p'}")
+        layers.append(layer)
+    return layers
+
+
+def _fit_chain(info: dict[str, Any], w: int, h: int, *, has_filters: bool) -> list[str]:
+    """Bring one clip to the size and pixel format of the preview."""
+    if (info["width"], info["height"]) == (w, h) and info["sar"] == "1:1":
+        chain = ["setsar=1"]
+    elif info["width"] * h == info["height"] * w and info["sar"] == "1:1":
+        chain = [f"scale={w}:{h}:flags=bilinear,setsar=1"]
+    else:
+        chain = [f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,"
+                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"]
+    if has_filters or info["pix_fmt"] not in ("yuv420p", "nv12") or info["is_still"]:
+        chain.append("format=yuv420p")
+    return chain
 
 
 def _build_ffmpeg_live_plan(
     plan,
     profile: RenderProfile,
+    folder: Path,
     *,
     gpu_grades_offloaded: bool = False,
     gpu_captions_offloaded: bool = False,
@@ -299,7 +320,7 @@ def _build_ffmpeg_live_plan(
     """Build GPU-accelerated FFmpeg live video (NV12) + audio (PCM) descriptors."""
     if os.environ.get("ORCA_LIVE_FFMPEG", "1").strip().lower() in {"0", "false", "no"}:
         return None, None
-    planned = _plan_direct_segments(plan.melt_timeline, plan.asset_paths, profile)
+    planned = _plan_direct_segments(plan.melt_timeline, plan.asset_paths, profile, limit=5000)
     if not planned:
         return None, None
     segments, track_filters, fps, total_frames, _clip_count = planned
@@ -330,119 +351,61 @@ def _build_ffmpeg_live_plan(
         and all(o.still and o.label.startswith("caption:") for o in overlays)
     )
 
+    if not single_seekable:
+        layers = _live_layers(overlays, fps, w, h)
+        if layers is None:
+            return None, None
+        parts = []
+        for seg in segments:
+            if seg["kind"] == "gap":
+                parts.append({"kind": "gap", "frames": seg["frames"]})
+                continue
+            info = seg["info"]
+            still = bool(info["is_still"])
+            exact = bool(seg["exact_fps"]) and seg["src_first_frame"] is not None
+            parts.append({"kind": "clip", "frames": seg["frames"], "path": str(seg["path"]), "still": still, "exact": exact,
+                          "first": seg["src_first_frame"] if exact else None, "in_sec": float(seg["in_sec"]),
+                          "cuda": use_nvdec and bool(info["cuda_ok"]) and not still,
+                          # One pixel format everywhere, so a clip rounds the same whatever it is joined with.
+                          "chain": [*_fit_chain(info, w, h, has_filters=True), *seg["filters"]]})
+        recipe = {"kind": "picture", "bin": ffmpeg_bin, "fps": [fps.numerator, fps.denominator], "size": [w, h], "total": total_frames,
+                  "segments": parts, "after": ["format=yuv420p", *track_filters] if track_filters else [], "layers": layers}
+        live = _started_plan(recipe, folder, "__ORCA_START_FRAME__")
+        return {**live, "pix_fmt": "nv12", "captions_baked": bool(layers)}, _build_ffmpeg_audio_plan(plan, fps, total_frames, ffmpeg_bin, folder)
+
+    # One clip: FFmpeg itself can start anywhere in it, without a program in between.
+    seg = segments[0]
+    info = seg["info"]
     can_cuda_scale = (
         use_nvdec
         and bool(caps.get("scale_cuda"))
         and not has_any_vfx
-        and all(
-            s["kind"] == "clip"
-            and s["info"]["cuda_ok"]
-            and s["exact_fps"]
-            and s["info"]["sar"] == "1:1"
-            and s["info"]["width"] * h == s["info"]["height"] * w
-            for s in segments
-        )
-        and len(segments) == 1
+        and info["cuda_ok"]
+        and seg["exact_fps"]
+        and info["sar"] == "1:1"
+        and info["width"] * h == info["height"] * w
     )
     can_cuda_overlay = can_cuda_scale and (not overlays or bool(caps.get("overlay_cuda")))
 
     args_before: list[str] = ["-nostdin", "-loglevel", "error"]
-    args_after: list[str] = []
-    filters: list[str] = []
-    input_idx = 0
-    part_labels: list[str] = []
-
-    for i, seg in enumerate(segments):
-        if seg["kind"] == "gap":
-            dur = seg["frames"] / float(fps)
-            filters.append(
-                f"color=c=black:s={w}x{h}:r={fps_str}:d={dur:.9f},"
-                f"trim=end_frame={seg['frames']},setpts=PTS-STARTPTS,format=yuv420p[part{i}]"
-            )
-            part_labels.append(f"[part{i}]")
-            continue
-
-        info = seg["info"]
-        seg_idx = input_idx
-        input_idx += 1
-
-        if single_seekable:
-            if use_nvdec and info["cuda_ok"]:
-                args_before += ["-hwaccel", "cuda"]
-                if can_cuda_scale:
-                    args_before += ["-hwaccel_output_format", "cuda"]
-            else:
-                args_before += ["-threads", "0"]
-            args_after += ["-i", seg["path"]]
-        else:
-            if info["is_still"]:
-                args_after += [
-                    "-loop", "1", "-framerate", fps_str,
-                    "-t", f"{seg['frames'] / float(fps):.9f}", "-i", seg["path"],
-                ]
-            else:
-                if use_nvdec and info["cuda_ok"]:
-                    args_after += ["-hwaccel", "cuda"]
-                else:
-                    args_after += ["-threads", "0"]
-                if seg["in_sec"] > 0:
-                    seek_t = (
-                        float(seg["src_first_frame"] / fps)
-                        if seg["exact_fps"] and seg["src_first_frame"] is not None
-                        else seg["in_sec"]
-                    )
-                    args_after += ["-ss", f"{seek_t:.9f}"]
-                args_after += ["-i", seg["path"]]
-
-        chain: list[str] = []
+    if use_nvdec and info["cuda_ok"]:
+        args_before += ["-hwaccel", "cuda"]
         if can_cuda_scale:
-            if overlays and can_cuda_overlay:
-                chain.append(f"scale_cuda={w}:{h}:format=yuv420p")
-            else:
-                chain.append(f"scale_cuda={w}:{h}:format=nv12")
-            if not single_seekable:
-                chain.append(f"trim=end_frame={seg['frames']},setpts=PTS-STARTPTS")
-            if not (overlays and can_cuda_overlay):
-                chain.append("hwdownload,format=nv12")
-            filters.append(f"[{seg_idx}:v:0]{','.join(chain)}[part{i}]")
-        else:
-            if not seg["exact_fps"]:
-                chain.append(f"fps={fps_str}")
-            if not single_seekable:
-                chain.append(f"trim=end_frame={seg['frames']},setpts=PTS-STARTPTS")
-            else:
-                chain.append("setpts=PTS-STARTPTS")
-            same_size = (info["width"], info["height"]) == (w, h) and info["sar"] == "1:1"
-            if not same_size:
-                if info["width"] * h == info["height"] * w and info["sar"] == "1:1":
-                    chain.append(f"scale={w}:{h}:flags=bilinear,setsar=1")
-                else:
-                    chain.append(
-                        f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,"
-                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
-                    )
-            else:
-                chain.append("setsar=1")
-            if seg["filters"] or info["pix_fmt"] not in ("yuv420p", "nv12") or info["is_still"]:
-                chain.append("format=yuv420p")
-            chain.extend(seg["filters"])
-            filters.append(f"[{seg_idx}:v:0]{','.join(chain)}[part{i}]")
-        part_labels.append(f"[part{i}]")
-
-    if len(part_labels) == 1 and (can_cuda_scale or single_seekable):
-        base_label = part_labels[0]
-        if track_filters:
-            filters.append(f"{base_label}format=yuv420p,{','.join(track_filters)}[basecut]")
-            base_label = "[basecut]"
-            can_cuda_overlay = False
+            args_before += ["-hwaccel_output_format", "cuda"]
     else:
-        prefix = "".join(part_labels)
-        concat_op = f"concat=n={len(part_labels)}:v=1:a=0," if len(part_labels) > 1 else ""
-        post = [f"settb=expr={fps.denominator}/{fps.numerator}", "setpts=N"]
-        if track_filters:
-            post.append("format=yuv420p")
-            post.extend(track_filters)
-        filters.append(f"{prefix}{concat_op}{','.join(post)}[basecut]")
+        args_before += ["-threads", "0"]
+    args_after: list[str] = ["-i", seg["path"]]
+    if can_cuda_scale and overlays and can_cuda_overlay:
+        chain = [f"scale_cuda={w}:{h}:format=yuv420p"]
+    elif can_cuda_scale:
+        chain = [f"scale_cuda={w}:{h}:format=nv12", "hwdownload,format=nv12"]
+    else:
+        chain = [] if seg["exact_fps"] else [f"fps={fps_str}"]
+        chain += ["setpts=PTS-STARTPTS", *_fit_chain(info, w, h, has_filters=bool(seg["filters"])), *seg["filters"]]
+    base_label = "[part0]"
+    filters: list[str] = [f"[0:v:0]{','.join(chain)}{base_label}"]
+    if track_filters:
+        filters.append(f"{base_label}format=yuv420p,{','.join(track_filters)}[basecut]")
         base_label = "[basecut]"
         can_cuda_overlay = False
 
@@ -450,7 +413,7 @@ def _build_ffmpeg_live_plan(
     if overlays:
         ov_built = _build_overlay_graph(
             overlays, fps, w, h,
-            first_input=input_idx,
+            first_input=1,
             base_label=base_label,
             cuda_pipeline=can_cuda_overlay,
         )
@@ -458,11 +421,10 @@ def _build_ffmpeg_live_plan(
             return None, None
         ov_inputs, ov_filters, stayed_cuda = ov_built
         args_after.extend(ov_inputs)
-        if single_seekable:
-            ov_filters = [
-                f.replace("gte(n,", "gte(n+__ORCA_START_FRAME__,").replace("lt(n,", "lt(n+__ORCA_START_FRAME__,")
-                for f in ov_filters
-            ]
+        ov_filters = [
+            f.replace("gte(n,", "gte(n+__ORCA_START_FRAME__,").replace("lt(n,", "lt(n+__ORCA_START_FRAME__,")
+            for f in ov_filters
+        ]
         filters.extend(ov_filters)
         last_label = "[vout]"
         if stayed_cuda:
@@ -472,42 +434,20 @@ def _build_ffmpeg_live_plan(
     else:
         last_label = base_label
 
-    ffmpeg_audio = _build_ffmpeg_audio_plan(plan, fps, total_frames, ffmpeg_bin)
+    ffmpeg_audio = _build_ffmpeg_audio_plan(plan, fps, total_frames, ffmpeg_bin, folder)
 
-    if single_seekable:
-        if last_label != "[liveout]":
-            filters.append(f"{last_label}format=nv12[liveout]")
-            last_label = "[liveout]"
-        extra_tail = [
-            "-map", last_label,
-            "-an", "-r", fps_str,
-            "-frames:v", "__ORCA_REMAINING_FRAMES__",
-            "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
-        ]
-        return {
-            "bin": ffmpeg_bin,
-            "seek_mode": "input",
-            "base_in_sec": float(segments[0]["in_sec"]),
-            "args_before": args_before,
-            "args_after": args_after + ["-filter_complex", ";".join(filters)] + extra_tail,
-            "pix_fmt": "nv12",
-            "captions_baked": captions_baked,
-        }, ffmpeg_audio
-
-    # Multi-segment / multi-track mode: trim at timeline frame boundary.
-    filters.append(
-        f"{last_label}trim=start_frame=__ORCA_START_FRAME__:end_frame={total_frames},"
-        f"setpts=PTS-STARTPTS,format=nv12[liveout]"
-    )
+    if last_label != "[liveout]":
+        filters.append(f"{last_label}format=nv12[liveout]")
+        last_label = "[liveout]"
     return {
         "bin": ffmpeg_bin,
-        "seek_mode": "trim",
-        "base_in_sec": 0.0,
+        "seek_mode": "input",
+        "base_in_sec": float(seg["in_sec"]),
         "args_before": args_before,
-        "args_after": args_after + [
-            "-filter_complex", ";".join(filters),
-            "-map", "[liveout]",
+        "args_after": [
+            *args_after, "-filter_complex", ";".join(filters), "-map", last_label,
             "-an", "-r", fps_str,
+            "-frames:v", "__ORCA_REMAINING_FRAMES__",
             "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
         ],
         "pix_fmt": "nv12",
@@ -648,6 +588,7 @@ def prepare_monitor(root, timeline, assets, folder, settings, *, force_live=Fals
     ffmpeg_live, ffmpeg_audio = _build_ffmpeg_live_plan(
         plan,
         profile,
+        folder,
         gpu_grades_offloaded=gpu_grades_offloaded,
         gpu_captions_offloaded=gpu_captions_offloaded,
     )

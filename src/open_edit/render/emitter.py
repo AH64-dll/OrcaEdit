@@ -247,6 +247,18 @@ def _emit_gap(playlist: etree._Element, frames: int, *, black: bool) -> None:
         etree.SubElement(playlist, "blank", attrib={"length": str(frames)})
 
 
+def settle_start(start_frame: int, taken: int, position_sec: float, previous_end_sec: float) -> int:
+    """First frame of a clip that follows another one directly.
+
+    A cut in the middle of a frame can round up for the clip before it and down
+    for the clip after it. Without a real overlap the second clip gives way by
+    that one frame; otherwise everything after it would move.
+    """
+    if start_frame == taken - 1 and position_sec > previous_end_sec - 1e-6:
+        return taken
+    return start_frame
+
+
 def emit_timeline(
     timeline: Timeline,
     config: EmitterConfig | None = None,
@@ -345,14 +357,16 @@ def emit_timeline(
         })
 
         current_frame = 0
+        previous_end = 0.0
         ordered = sorted(track.clips, key=lambda c: c.position_sec)
         for index, clip in enumerate(ordered):
             # The IR uses half-open intervals; MLT entry/tractor "out" is
             # inclusive. Quantize shared edit boundaries, not each duration
             # independently, so fractional-frame positions do not accumulate drift.
-            start_frame = round(clip.position_sec * fps_num / fps_den)
             clip_dur = clip.out_point_sec - clip.in_point_sec
+            start_frame = settle_start(round(clip.position_sec * fps_num / fps_den), current_frame, clip.position_sec, previous_end)
             end_frame = round((clip.position_sec + clip_dur) * fps_num / fps_den)
+            previous_end = clip.position_sec + clip_dur
             count = max(1, end_frame - start_frame)
             if start_frame > current_frame:
                 _emit_gap(playlist, start_frame - current_frame, black=track_index == base_index)

@@ -582,7 +582,8 @@ async def test_motion_voice_threads(tmp_path):
     preview = await s.request(
         dict(action="preview", revision=live["graph_revision"], interactive=True, live=True, time=1.05)
     )
-    assert "live" in preview and "tracked-effects" in json.dumps(preview["live"])
+    recipe = next(Path(a).read_text() for a in preview["live"]["ffmpeg_live"]["args_after"] if a.endswith(".json"))
+    assert "tracked-effects" in recipe
     await s.request(dict(action="reply_note", id=key, text="أبطأ من فضلك"))
     assert context(root, s._token)["notes"][0]["replies"][0]["text"] == "أبطأ من فضلك"
     reply = await profile.dispatch("reply", dict(note_id=key, request_id="follow", text="Tracked"), root)
