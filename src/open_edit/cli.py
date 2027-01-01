@@ -374,6 +374,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         remotion_uids=getattr(args, "remotion_uids", ()),
         nice_level=10,
         encoder_backend=getattr(args, "encoder", None),
+        expected_revision=getattr(args, "expected_revision", None),
     )
     if result.ok:
         if args.json:
@@ -776,6 +777,7 @@ def main(argv: list[str] | None = None) -> int:
     p_render.add_argument("--vb", default=None, help="video bitrate override, e.g. 10M")
     p_render.add_argument("--preset", default=None, help="encoder preset override")
     p_render.add_argument("--fps-num", type=int, help="Output frame rate numerator")
+    p_render.add_argument("--expected-revision", type=int, help="Reject a render if the timeline has changed")
     p_render.add_argument("--fps-den", type=int, help="Output frame rate denominator")
     p_render.add_argument("--scale", default=None, help="output scale override, e.g. 1280x720")
     p_render.add_argument("--codec", default=None, choices=["h264", "hevc", "av1"],

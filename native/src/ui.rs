@@ -277,8 +277,10 @@ fn linked_controls(a: &Value) -> El {
                     true,
                     move |_, tx| {
                         let id = id.clone();
-                        let mut options = FileDialogOptions::default();
-                        options.title = "Locate original media".into();
+                        let options = FileDialogOptions {
+                            title: "Locate original media".into(),
+                            ..Default::default()
+                        };
                         tx.open_files(options, move |s: &mut Editor, answer, _| match answer {
                             Ok(Some(paths)) if paths.len() == 1 => {
                                 s.send(json!({"action":"relink","id":id,"path":paths[0]}))
@@ -727,7 +729,7 @@ fn comments(s: &Editor) -> El {
     }
     if !mark.tool.is_empty() {
         body=body.child(hint("Drag on the monitor. For a timed path, play the clip and trace the subject. Marks stay out of exports."))
-            .child(btn("propose-motion","Suggest animation",None,mark.animate,true,|s,_|s.mark.animate=!s.mark.animate));
+            .child(btn("propose-motion","Suggest animation",None,mark.animate,true,|s,_| s.mark.animate = !s.mark.animate));
     }
     for value in list(&s.project["objects"]) {
         let id = string(value).to_owned();
@@ -1041,7 +1043,7 @@ fn agent(s: &Editor) -> El {
             move |s, _| s.agent_mode = key.into(),
         ));
     }
-    body = body.child(btn("media-permission", if s.share_media {"✓ Share media with host"}else{"Share media with host"},None,s.share_media,true,|s,_|s.share_media=!s.share_media))
+    body = body.child(btn("media-permission", if s.share_media {"✓ Share media with host"}else{"Share media with host"},None,s.share_media,true,|s,_| s.share_media = !s.share_media))
         .child(hint("A connected host may forward media to a remote model. Leave off to share only project data."));
     for (key, name) in [
         ("codex-chat", "Connect Codex CLI"),
@@ -1118,7 +1120,7 @@ fn guidance(s: &Editor) -> El {
         .child(text_input(&g.search,type_::BODY).key("skill-filter").label("Search skills").h(33.).padding(7.).fill(c(BG)).color(c(INK))
                .on_edit(|s:&mut Editor|&mut s.guide.search))
         .child(btn("exclude-global","Exclude global defaults",None,g.private,true,|s,_|{
-            s.guide.private=!s.guide.private;
+            s.guide.private = !s.guide.private;
         }));
     for choice in list(&g.choices) {
         let key = string(&choice["id"]).to_string();
@@ -1215,7 +1217,7 @@ fn flip_preview(s: &mut Editor, key: &str) {
 fn export(s: &Editor) -> El {
     col().gap(14.).child(title("Export video")).child(property("Container","MP4"))
         .child(property("Video","H.264")).child(property("Audio","AAC  ·  48 kHz"))
-        .child(btn("encoder",if s.cpu_only {"Encoder  ·  CPU"} else {"Encoder  ·  Auto (GPU first)"},None,true,true,|s,_|s.cpu_only=!s.cpu_only))
+        .child(btn("encoder",if s.cpu_only {"Encoder  ·  CPU"} else {"Encoder  ·  Auto (GPU first)"},None,true,true,|s,_| s.cpu_only = !s.cpu_only))
         .child(property("Duration",time(s.duration())))
         .child(eyebrow("QUALITY"))
         .child(row().gap(6.).child(btn("standard","Standard",None,!s.high_quality,true,|s,_|s.high_quality=false).grow(1.))

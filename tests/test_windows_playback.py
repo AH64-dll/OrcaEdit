@@ -1,4 +1,4 @@
-"""Guards, two real cuts, and source preview invalidation on Windows."""
+"""Guards, two real cuts, and source preview invalidation on Windows and Linux."""
 import asyncio, json, subprocess as sp
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +12,7 @@ from open_edit.render.encoder import select_encoder
 from open_edit.storage.edit_graph import GraphRevisionConflict
 
 
-pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows monitor and encoding paths')
+pytestmark = pytest.mark.skipif(sys.platform not in ('win32', 'linux'), reason='Desktop monitor and encoding paths')
 
 def make(path, color, tone):
     sp.run(["ffmpeg","-v","error","-f","lavfi","-i",f"color={color}:s=640x360:r=30:d=2",

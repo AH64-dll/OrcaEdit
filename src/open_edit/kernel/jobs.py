@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -63,6 +64,14 @@ def start(project_path: Path, kind: str, args: dict[str, Any]) -> str:
             cwd=project_path, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
             env={**os.environ, progress.ENV: str(progress.progress_file(project_path, job_id))}, **options)
     _CHILDREN[job_id] = process
+    # The final status is written before the process exits. A client that
+    # sees it has no reason to poll again, and a disconnected client may
+    # never poll at all. Reap independently without holding up host exit.
+    def collect() -> None:
+        process.wait()
+        _CHILDREN.pop(job_id, None)
+
+    threading.Thread(target=collect, name=f"orca-{job_id}", daemon=True).start()
     return job_id
 
 
@@ -160,9 +169,10 @@ def cancel(project_path: Path, job_id: str) -> dict[str, Any] | None:
     data = read(project_path, job_id)
     if data is None or data["status"] in DONE:
         return data
-    pid = data.get("pid") or (_CHILDREN[job_id].pid if job_id in _CHILDREN else None)
+    child = _CHILDREN.get(job_id)
+    pid = data.get("pid") or (child.pid if child else None)
     data = write(project_path, job_id, status="cancelled", error="cancelled by user")
-    if pid:
+    if pid and data["status"] == "cancelled":
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             if os.name == "posix":
                 os.killpg(pid, signal.SIGTERM)

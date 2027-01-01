@@ -353,9 +353,9 @@ class RenderJobService:
                 "SELECT job_id, status, created_at, updated_at, graph_revision, "
                 "edit_graph_hash, params_json "
                 "FROM render_jobs WHERE project_id = ? AND mode = ? "
-                "AND edit_graph_hash = ? AND status IN ('queued', 'running') "
+                "AND edit_graph_hash = ? AND graph_revision = ? AND status IN ('queued', 'running') "
             )
-            query_params: list[object] = [project_id, mode, graph_hash]
+            query_params: list[object] = [project_id, mode, graph_hash, revision]
             query += "AND params_json IS ? "
             query_params.append(params_json)
             query += "ORDER BY created_at DESC LIMIT 1"
@@ -682,6 +682,10 @@ class RenderJobService:
                 sys.executable, "-I", "-m", "open_edit.cli", "render",
                 "--mode", mode, "--json",
             ]
+        # Desktop exports already own an immutable project snapshot. Direct
+        # render workers read the live database and must pin their own read.
+        if mode in ("proxy", "final", "overlay") and not params.get("export") and job and job.graph_revision is not None:
+            command += ["--expected-revision", str(job.graph_revision)]
         if mode not in ("overlay", "preview-chunks", "graphics") and not params.get('export'):
             for key, flag in (("profile", "--profile"), ("quality", "--quality"),
                               ("crf", "--crf"), ("vb", "--vb"), ("preset", "--preset"),

@@ -106,9 +106,12 @@ def _run_mlt_only_render(args: dict[str, Any], project_path: Path) -> dict[str, 
         mode = "proxy"
     render_id = f"render_{os.urandom(6).hex()}"
 
+    command = [sys.executable, "-I", "-m", "open_edit.cli", "render", "--mode", mode, "--json"]
+    if args.get("expected_revision") is not None:
+        command.extend(["--expected-revision", str(args["expected_revision"])])
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-m", "open_edit.cli", "render", "--mode", mode, "--json"],
+            command,
             stdin=subprocess.DEVNULL, cwd=str(project_path),
             check=False,
             capture_output=True,
@@ -181,7 +184,11 @@ def run_trigger_render(args: dict[str, Any], project_path: Path) -> dict[str, An
 
     render_id = f"render_{os.urandom(6).hex()}"
     try:
-        timeline = _load_timeline(project_path)
+        from open_edit.kernel.export_service import _project_snapshot
+
+        revision, timeline, _assets = _project_snapshot(project_path)
+        if args.get("expected_revision") is not None and args["expected_revision"] != revision:
+            return build_failure_tool_result("stale_revision", render_id, detail="The project revision changed before rendering.")
         if not timeline.overlays:
             return build_failure_tool_result("no_overlay", render_id,
                                              detail="No HTML overlays are present. Choose proxy or final for plain video.")
@@ -205,7 +212,7 @@ def run_trigger_render(args: dict[str, Any], project_path: Path) -> dict[str, An
                                          detail="Check the project timeline, render directories and HyperFrames setup.")
 
     def render_background() -> str:
-        result = _run_mlt_only_render({"mode": "proxy"}, project_path)
+        result = _run_mlt_only_render({"mode": "proxy", "expected_revision": revision}, project_path)
         if not result.get("output_path") or result.get("error"):
             raise html_overlay.OverlayRenderError("Background render failed.", bg_path=None)
         return result["output_path"]
@@ -251,9 +258,13 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="OpenEdit overlay render worker")
     parser.add_argument("--project", type=Path, required=True)
+    parser.add_argument("--expected-revision", type=int)
     args = parser.parse_args()
     try:
-        result = run_trigger_render({"mode": "overlay"}, args.project.resolve())
+        options = {"mode": "overlay"}
+        if args.expected_revision is not None:
+            options["expected_revision"] = args.expected_revision
+        result = run_trigger_render(options, args.project.resolve())
         output_path = result.get("output_path") or result.get("path")
         result = {**result, "ok": bool(output_path) and not result.get("error"), "mode": "overlay"}
         if output_path:

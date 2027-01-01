@@ -317,7 +317,7 @@ impl GpuPipeline {
                         return Err("Caption mask truncated".into());
                     }
                     // Convert BGRA -> straight-alpha RGBA in place once on load.
-                    for px in bgra.chunks_exact_mut(4) {
+                    for px in bgra.as_chunks_mut::<4>().0 {
                         px.swap(0, 2);
                     }
                     let pixels = Pixels::from_rgba(cw as u32, ch as u32, bgra);
@@ -462,7 +462,7 @@ mod tests {
         let surface = NativeSurface::new();
         // Solid bright red BGRX frame (B=0, G=0, R=255, X=255).
         let mut frame = vec![0u8; 64 * 64 * 4];
-        for px in frame.chunks_exact_mut(4) {
+        for px in frame.as_chunks_mut::<4>().0 {
             px[2] = 255;
             px[3] = 255;
         }

@@ -925,10 +925,9 @@ mod tests {
                         assert!((rt.state.cursor - paused).abs() < 0.036);
                     }
                     if (6..=35).contains(&i) {
-                        assert_ne!(
+                        assert!(
                             pixels[960 * 4 * 410..960 * 4 * 470]
-                                == previous[960 * 4 * 410..960 * 4 * 470],
-                            true,
+                                != previous[960 * 4 * 410..960 * 4 * 470],
                             "Caption did not refresh"
                         );
                     }

@@ -12,17 +12,27 @@ The desktop window, controls, timeline and video player use Rune. The editing en
 4. Open **Graphics** to add captions, text and shapes. **Code** opens project JSX. Apply source edits before switching projects. Text and shapes share the graphics document's time range. Captions start at the playhead.
 5. **Export** creates a verified MP4 from a snapshot. Auto mode uses hardware decode/scale/composite/encode (`NVDEC` + `scale_cuda`/`overlay_cuda` + `NVENC`, with automatic fallback to bundled FFmpeg or CPU) and single-process direct audio mixing, with parallelized QC for agent MCP renders. Click the encoder button to force CPU encoding. The status line reports the encoder after verification. Duplicate filenames are preserved by choosing a new output name. Source-frame replacement is opt-in with `OPEN_EDIT_REPAIR=1`. Set `ORCA_LIVE=0` to disable live streaming, `ORCA_DIRECT_VIDEO=0` to use the MLT compositor for all exports, or `ORCA_SYSTEM_FFMPEG=0` to restrict FFmpeg to the bundled copy.
 
-**Aero** is the default, based on the earlier editor's glass title bar, library, monitor and editing drawer. **Minimal** uses a compact dark layout with an inspector. The top bar changes themes without closing the project. The choice is saved for the next launch. The native version uses on-demand previews and a smaller set of graphics and export controls than the earlier editor. It does not include the full graphical keyframe editor or built-in provider chat.
+**Aero** is the default, based on the earlier editor's glass title bar, library, monitor and editing drawer. **Minimal** uses a compact dark layout with an inspector. The top bar changes themes without closing the project. The choice is saved for the next launch. The native version uses on-demand previews and a smaller set of graphics and export controls than the earlier editor. It does not include the full graphical keyframe editor.
 
 ## Work with an agent
 
-Open **Guide & review** in Aero or **Agent** in Minimal. Copy the Codex TOML, OpenCode JSON or generic MCP JSON into your agent host's configuration. Restart the connection when changing projects. Each configuration is tied to one project and the local Python environment. Keep it private.
+Open **Guide & review** in Aero or **Agent** in Minimal. Choose the access you want the host to have before connecting.
 
-**Mark for AI** saves a timestamped instruction. In Aero, **Skills & project memory** opens persistent project guidance. Minimal has a **Guide** tab. The agent can read the brief, notes, media samples and history, then propose a labeled change. Review the operations and approve or reject them in Orca. A stale proposal needs a new review against the current revision. This connection cannot run scripts, render or apply edits on its own. Only connect hosts you trust with the project media and notes.
+- **Read only** lets the host inspect the project.
+- **Review proposals** lets the agent propose changes for your approval. Review the operations and approve or reject them in Orca. A stale proposal needs a new review against the current revision.
+- **Live edit** lets the host apply reversible changes immediately. You can inspect recent edits or disconnect from the editor.
+
+Media sharing is a separate permission. A connected host may forward project data and permitted media to a remote model. Keep configurations private. Copying a new configuration revokes the old one. Reconnect when switching projects. You can use **Connect Codex CLI**, the watch folder, Codex TOML, OpenCode JSON or generic MCP JSON.
+
+**Mark for AI** saves a timestamped instruction. In Aero, **Skills & project memory** opens persistent project guidance. Minimal has a **Guide** tab.
 
 ### Trusted local agents
 
-`open_edit mcp` without the review profile is a direct connection for an agent you run yourself. Three tools cover most work: `make_video` builds, exports and checks a whole video from one description, `look` returns pictures of a page, a file, the timeline or the export, and `status` says what is running and what comes next. The other tools make single edits. The same tools work in a terminal:
+`open_edit mcp` without a project access profile is a direct connection for a trusted local agent. It can run scripts, edit the project and write files. A named output can replace an existing export. Use a fresh path to keep previous versions. Orca checks for collisions with the specified inputs and registered project sources, including the actual `-draft` name.
+
+`make_video` builds, exports and checks a video from one description. `look` returns pictures of a page, a file, the timeline or the export. `status` reports progress and the last export. For a background export, pass the returned `job_id` to `get_render_job`. With a named destination, wait for success and use `saved_to` for `trigger_render` or `output` for `make_video`.
+
+After activating the installed virtual environment, run these commands from your project folder.
 
 ```bash
 open_edit do look source=scene.html
@@ -34,16 +44,17 @@ open_edit do status
 
 ## Linux x86-64 setup
 
-The prepared local checkout is ready to launch. For a fresh extraction, install `uv`, FFmpeg with libx264, FFprobe, MLT 7 with `melt`, and GStreamer with H.264/AAC playback support. Use a graphical session with a working file chooser. The prebuilt executable requires glibc 2.39 or newer. From the extracted folder, run:
+For a fresh extraction, install `uv`, FFmpeg with libx264, FFprobe, MLT 7 with `melt`, and GStreamer with H.264/AAC playback support. Use a graphical session with a working file chooser. The prebuilt executable requires glibc 2.39 or newer. From the extracted release folder, verify the contents and start the editor.
 
 ```sh
+sha256sum --check --quiet MANIFEST.sha256
 ./scripts/build-linux.sh --prebuilt --menu
 ./Start-Orca-Rune
 ```
 
 To build from source on a different Linux system, install Rust via rustup and a native linker, then omit `--prebuilt`. Cargo uses the pinned toolchain and Rune commit. The bootstrap installs the locked Python 3.12 environment. Initial setup needs network access. Keep the installation folder in place or rerun setup after moving it. The optional `--menu` flag writes a per-user desktop entry.
 
-Add `--graphics` to setup with Node.js and npm available to enable JSX edits, graphics layers and the optional headless Chromium renderer. The editor window remains native. These worker dependencies live in `.runtime/` and are not bundled in the archives.
+Add `--graphics` to setup with Node.js 24 or newer and npm available to enable JSX edits, graphics layers and the optional headless Chromium renderer. The editor window remains native. These worker dependencies live in `.runtime/` and are available to the installed CLI and MCP host as well as the desktop editor.
 
 ## Windows x64
 
@@ -57,4 +68,6 @@ Remove it from **Settings > Apps > Installed apps**. Projects are kept. If setup
 
 ## Development checks
 
-Run `.venv/bin/python -m pytest -q` and `(cd native && cargo test --locked)`. The tests cover real MCP review, revision conflicts, native theme switching, preview, export and selected rendering edge cases. Run `python3 scripts/package_rune_linux.py` after a release build to create the Linux archive. For Windows, build `orca-editor.exe` from `native/` with `cargo build --locked --release --target x86_64-pc-windows-gnu`, then run `python3 scripts/package_rune_windows.py` and `python3 scripts/build_windows_setup.py` from the checkout root. These need the MinGW-w64 compiler (including `windres`), `uv` and NSIS 3. For a new version, update `pyproject.toml`, `uv.lock` and `native/assets/orca.rc`.
+Run `.venv/bin/python -m pytest -q` and `(cd native && cargo test --locked)`. The tests cover real MCP review, revision conflicts, native theme switching, preview, export and selected rendering edge cases.
+
+Package releases from a clean Git checkout. Run `python3 scripts/package_rune_linux.py` after a release build to create the Linux archive. For Windows, build `orca-editor.exe` from `native/` with `cargo build --locked --release --target x86_64-pc-windows-gnu`, then run `python3 scripts/package_rune_windows.py` and `python3 scripts/build_windows_setup.py` from the checkout root. These need the MinGW-w64 compiler (including `windres`), `uv` and NSIS 3. For a new version, update `pyproject.toml`, `uv.lock`, `native/Cargo.toml`, `native/Cargo.lock` and `native/assets/orca.rc`.

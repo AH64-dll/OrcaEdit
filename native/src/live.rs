@@ -17,6 +17,10 @@ use std::{
 
 const MAX_POOLED_FRAMES: usize = 12;
 const MAX_INSTANT_STEP_FRAMES: u64 = 4;
+// Bound the application's queue to 250 ms at 48 kHz. A Bluetooth sink
+// can itself hold more than that. Counting samples already accepted by
+// the device against this budget starves the decoder and slows playback.
+const MAX_QUEUED_AUDIO_FRAMES: u64 = 12_000;
 
 /// Zero-allocation `[plane0, plane1]` pool shared between the video reader thread and
 /// Rune's `NativeSurface` GPU uploader via `PlaneRecycler`.
@@ -408,8 +412,10 @@ fn paint(
         for (y, row) in layer.chunks_exact((r - l) * 4).enumerate() {
             let from = ((t + y) * w + l) * 4;
             for (fg, bg) in row
-                .chunks_exact(4)
-                .zip(pixels[from..from + row.len()].chunks_exact_mut(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(pixels[from..from + row.len()].as_chunks_mut::<4>().0)
             {
                 let a = fg[3] as u32;
                 if a == 0 {
@@ -667,7 +673,7 @@ impl Live {
             out.set_volume(volume);
             while !s.finished
                 && out.free_bytes() >= 1920
-                && s.pushed.saturating_sub(out.heard_frames()) < 12000
+                && out.position().queued_frames() < MAX_QUEUED_AUDIO_FRAMES
             {
                 match audio.rx.try_recv() {
                     Ok(pcm) => {
@@ -698,7 +704,7 @@ impl Live {
                 let end = ((self.frames - s.start) as f64 / self.fps * 48000.).ceil() as u64 + 1920;
                 while s.pushed < end
                     && out.free_bytes() >= 1920
-                    && s.pushed.saturating_sub(out.heard_frames()) < 12000
+                    && out.position().queued_frames() < MAX_QUEUED_AUDIO_FRAMES
                 {
                     if out.push_bytes(&[0u8; 1920]).ok() != Some(1920) {
                         return Err("Audio tail buffer failed".into());
@@ -969,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires ORCA_LIVE_FIXTURE and the local Windows media runtime"]
+    #[ignore = "requires ORCA_LIVE_FIXTURE and a working audio output"]
     fn stream_timeline() {
         let path = std::env::var("ORCA_LIVE_FIXTURE").unwrap();
         let plan: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();

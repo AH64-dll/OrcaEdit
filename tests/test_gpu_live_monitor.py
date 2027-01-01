@@ -13,7 +13,7 @@ from open_edit.ir.types import Effect
 from open_edit.render import live_start
 from open_edit.render.live_monitor import _extract_gpu_grade
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows live monitor pipeline")
+pytestmark = pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="Desktop live monitor pipeline")
 
 
 def _make_clip(path, color: str, tone: int, dur: float = 2.0):

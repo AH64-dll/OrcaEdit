@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.6.3+orca.rune.8
+
+### Exports and timeline edits
+
+- Drafts check the generated filename before writing. Agent exports reject paths belonging to imported or linked originals and check again before replacing the destination.
+- Named background exports report success only after delivery. Project status notices a missing export even if the render cache survives.
+- A queued render rejects a changed revision instead of exporting a different edit. Desktop exports still use their captured snapshot.
+- MOV and Matroska outputs now use the requested container. A failed conversion leaves the previous file in place.
+- Drafts use the source frame rate when no rate was specified, round dimensions to even pixels and report their actual output size and frame rate.
+- Updating clip names, gain or fades on a matching picture keeps its identity. Completed background workers are collected even if the client disconnects.
+
+### Playback and installation
+
+- Playback keeps feeding high-latency audio devices, including Bluetooth, while keeping the app's own queue bounded.
+- Linux CLI and agent sessions discover the native monitor and optional graphics workers beside the installed environment.
+- Linux releases include the Rust build script, runtime bootstrap, test helpers, build identity and a file checksum manifest. Packaging checks that the executable matches the clean release commit.
+
 ## 1.6.2+orca.rune.7
 
 Ready-made packages for Windows and Linux with everything from 1.6.0 and 1.6.1, checked with the

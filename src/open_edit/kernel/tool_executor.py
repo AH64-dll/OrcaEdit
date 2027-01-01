@@ -288,6 +288,17 @@ def _run_tool(name: str, args: dict[str, Any], project_path: Path) -> dict[str, 
         from open_edit.kernel import jobs
 
         job = jobs.wait(project_path, args["job_id"], args.get("wait_sec") or 0)
+        if job and job["kind"] == "render" and job["status"] == "succeeded":
+            from open_edit.kernel.render_jobs import (
+                DEFAULT_RENDER_JOB_SERVICE,
+                public_job,
+            )
+
+            rendered = DEFAULT_RENDER_JOB_SERVICE.get(project_path, job["render_job_id"])
+            if rendered:
+                return {"ok": True, **public_job(rendered, include_details=args.get("include_details", False)),
+                        "job_id": job["job_id"], "render_job_id": rendered.job_id,
+                        "saved_to": job["result"]["output"]}
         return _job_answer(job) if job else {"ok": False, "error": f"job not found: {args['job_id']}"}
     if name == "cancel_render_job" and _is_background_job(args.get("job_id")):
         from open_edit.kernel import jobs
@@ -407,7 +418,7 @@ def _make_video(args: dict[str, Any], project_path: Path) -> dict[str, Any]:
 
         initialise_project(project_path)
     try:
-        prepare(project_path, args.get("spec"), args.get("spec_path"), args.get("output"))  # every mistake at once, before any slow work
+        prepare(project_path, args.get("spec"), args.get("spec_path"), args.get("output"), draft=bool(args.get("draft")))
     except SpecError as exc:
         return {"ok": False, "status": "error", "error_code": "spec_problems", "error": str(exc), "problems": exc.problems}
     wanted = {k: v for k, v in args.items() if k != "wait_sec"}
@@ -452,6 +463,9 @@ async def _detached_render(args: dict[str, Any], params: dict[str, Any], mode: s
     if job is None or not job.get("render_job_id"):
         return {"ok": False, "error": (job or {}).get("error") or "the export did not start", "error_code": "render_enqueue_rejected"}
     render_id, seconds = job["render_job_id"], args.get("wait_sec")
+    # An export with a named destination only succeeds after the outer
+    # worker has delivered that file. The inner job stops at the render cache.
+    public_id = job_id if target else render_id
     limit = float("inf") if args.get("wait") else float(seconds or 0)
     clock = asyncio.get_running_loop().time
     deadline = clock() + limit
@@ -464,12 +478,14 @@ async def _detached_render(args: dict[str, Any], params: dict[str, Any], mode: s
             result = dict(finished.result or {})
             result.update(render_id=render_id, duration_s=result.get("duration_sec", 0.0), **({"saved_to": str(target)} if target else {}))
             return result
-        return {"ok": True, **public_job(finished, include_details=False), **({"saved_to": str(target)} if target else {})}
+        return {"ok": True, **public_job(finished, include_details=False), "job_id": public_id,
+                **({"render_job_id": render_id, "saved_to": str(target)} if target else {})}
     if job and job["status"] in jobs.DONE:
         if args.get("wait"):
             raise RuntimeError(job.get("error") or f"render ended as {job['status']}")
-        return {"ok": False, "job_id": render_id, "status": job["status"], "error": job.get("error")}
-    return {"ok": True, "job_id": render_id, "status": finished.status if finished else "queued", "mode": mode,
+        return {"ok": False, "job_id": public_id, "status": job["status"], "error": job.get("error")}
+    status = job["status"] if target and job else finished.status if finished else "queued"
+    return {"ok": True, "job_id": public_id, "status": status, "mode": mode,
             **({"progress": job["progress"]} if job and job.get("progress") else {}),
             "message": "Rendering in the background, also if you disconnect. get_render_job(job_id, wait_sec=60) waits for it."}
 
@@ -577,7 +593,10 @@ async def _run_trigger_render(args: dict[str, Any], project_path: Path) -> dict[
         return {"ok": False, "status": "error", "error": f"output_path works with proxy, final and overlay, not {mode}",
                 "error_code": "schema_validation_failed"}
 
-    from open_edit.kernel.render_jobs import DEFAULT_RENDER_JOB_SERVICE, RenderEnqueueError
+    from open_edit.kernel.render_jobs import (
+        DEFAULT_RENDER_JOB_SERVICE,
+        RenderEnqueueError,
+    )
 
     # The agent waits for the same durable job REST clients poll. This keeps
     # queueing, timeout, cancellation, output contracts, and audit history

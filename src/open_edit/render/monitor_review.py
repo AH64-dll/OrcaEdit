@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import base64
-import math
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import shutil
@@ -114,6 +114,15 @@ def _audio_summary(root, revision, pcm, start, end):
     return dict(waveform_peak=bins, words=sorted(words, key=lambda w: w["start_sec"])[:150])
 
 
+def monitor_executable() -> Path:
+    """Locate the native monitor beside the installed Python environment."""
+    explicit = os.environ.get("ORCA_MONITOR_EXE")
+    if explicit:
+        return Path(explicit)
+    relative = "OrcaEditor.exe" if os.name == "nt" else "native/target/release/orca-editor"
+    return Path(sys.prefix).parent / relative
+
+
 class MonitorReview:
     def __init__(self, root):
         self.root = root
@@ -137,9 +146,8 @@ class MonitorReview:
 
     def _capture(self, plan, frames, output):
         if self.worker is None or self.worker.poll() is not None:
-            executable = os.environ.get("ORCA_MONITOR_EXE") or str(Path(sys.prefix).parent / "OrcaEditor.exe")
             self.worker = subprocess.Popen(
-                [executable, "--monitor-pipe"],
+                [str(monitor_executable()), "--monitor-pipe"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

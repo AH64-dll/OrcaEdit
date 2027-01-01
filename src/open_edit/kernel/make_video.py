@@ -12,6 +12,8 @@ import asyncio
 import contextlib
 import os
 import shutil
+import subprocess
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from fractions import Fraction
@@ -30,12 +32,27 @@ HTML = (".html", ".htm")
 VIDEO_TYPES = (".mp4", ".mov", ".mkv")
 
 
-def publish(made: Path, target: Path) -> Path:
+def publish(made: Path, target: Path, *, project: Path | None = None) -> Path:
     """Put a finished file at ``target`` in one step, so it is never half written."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    pending = target.with_name(f".{target.name}.{os.getpid()}.part")
+    fd, name = tempfile.mkstemp(prefix=".orca-", suffix=".part", dir=target.parent)
+    os.close(fd)
+    pending = Path(name)
     try:
-        shutil.copyfile(made, pending)
+        # The internal renderer produces MP4. MOV and Matroska need their own
+        # muxer even when both streams can be copied without re-encoding.
+        muxer = {".mov": "mov", ".mkv": "matroska"}.get(target.suffix.lower())
+        if muxer:
+            command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(made),
+                       "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-f", muxer, str(pending)]
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800, check=False)
+            if done.returncode:
+                raise ValueError(f"Could not write {target.name}: {done.stderr.decode(errors='replace')[-500:]}")
+        else:
+            shutil.copyfile(made, pending)
+        # A user can link another source while a long export is running.
+        if project is not None and (problem := output_problem(target, project)):
+            raise ValueError(problem)
         small_files.replace(pending, target)
     except PermissionError as exc:
         raise PermissionError(f"Could not replace {target.name}. If it is open in another program, such as a video player, "
@@ -50,8 +67,15 @@ def output_problem(target: Path, project: Path) -> str:
         return f"output must end in {', '.join(VIDEO_TYPES)}"
     if target.is_dir():
         return f"output is a folder: {target}"
-    if (project / ".open_edit").resolve() in target.resolve().parents:
+    destination = target.resolve()
+    if (project / ".open_edit").resolve() in destination.parents:
         return "output cannot be inside .open_edit"
+    from open_edit.storage.assets import list_assets_from_disk
+
+    for asset in list_assets_from_disk(project):
+        for source in (asset.original_path, asset.stored_path):
+            if source and Path(source).is_absolute() and destination == Path(source).resolve():
+                return "output is a project source file; choose a different name"
     return ""
 
 
@@ -63,7 +87,8 @@ def _size(value: Any) -> tuple[int, int] | None:
     return None
 
 
-def prepare(project: Path, spec: dict[str, Any] | None, spec_path: str | None, output: str | None = None) -> dict[str, Any]:
+def prepare(project: Path, spec: dict[str, Any] | None, spec_path: str | None, output: str | None = None,
+            *, draft: bool = False) -> dict[str, Any]:
     """Read and check the whole description before any slow work. Raises :class:`SpecError` with every problem."""
     loaded, base = load_spec(spec, spec_path, project)
     items, problems = resolve_items(loaded, base)
@@ -80,6 +105,8 @@ def prepare(project: Path, spec: dict[str, Any] | None, spec_path: str | None, o
     if chosen:
         target = Path(str(chosen)).expanduser()
         target = target if target.is_absolute() else (project if output else base) / target
+        if draft and target.name:
+            target = target.with_name(f"{target.stem}-draft{target.suffix}")
         problem = output_problem(target, project)
         if not problem and any(i["path"] == target.resolve() for rows in items.values() for i in rows):
             problem = "output is also one of the source files"
@@ -125,6 +152,7 @@ def compile_scenes(project: Path, plan: dict[str, Any], *, scale: float = 1.0, c
         at = cursor if item["at"] is None else item["at"]
         if item not in pages:
             entry = {k: item[k] for k in ("in", "out", "label") if item[k]} | {"file": str(item["path"]), "at": at}
+            entry.update({k: item[k] for k in item["audio_keys"]})
             picture.append(entry)
             if item["out"] is None:
                 from open_edit.render.direct_video import _probe_video_stream
@@ -164,8 +192,8 @@ def compile_scenes(project: Path, plan: dict[str, Any], *, scale: float = 1.0, c
 async def build(project: Path, args: dict[str, Any], export: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
     """The whole job. ``args``: spec or spec_path, output, render, draft."""
     started = time.monotonic()
-    plan = prepare(project, args.get("spec"), args.get("spec_path"), args.get("output"))
     draft = bool(args.get("draft"))
+    plan = prepare(project, args.get("spec"), args.get("spec_path"), args.get("output"), draft=draft)
     home, scale = project, 1.0
     if draft:
         # A draft is a small, separate video. The real timeline is not touched.
@@ -175,11 +203,17 @@ async def build(project: Path, args: dict[str, Any], export: Callable[[dict[str,
 
             home.mkdir(parents=True, exist_ok=True)
             initialise_project(home)
-        plan["fps"] = (plan["fps"] or Fraction(30)) / 2
-        if plan["output"]:
-            plan["output"] = plan["output"].with_name(f"{plan['output'].stem}-draft{plan['output'].suffix}")
+        if any(item["path"].suffix.lower() in HTML for item in plan["items"]["picture"]):
+            size, fps = (1920, 1080), Fraction(30)
+        else:
+            size, fps = _picture_shape(project, plan["items"]["picture"])
+        plan["size"] = plan["size"] or size or (1920, 1080)
+        plan["fps"] = max(Fraction(1), (plan["fps"] or fps or Fraction(30)) / 2)
     timings: dict[str, float] = {}
-    spec, scenes = await asyncio.to_thread(compile_scenes, home, plan, scale=scale, crf=23 if draft else 16)
+    # Draw odd half-dimensions at full resolution and let the final scaler
+    # round to an even pixel count for the encoder.
+    draw_scale = 1.0 if draft and any(v % 4 or v < 32 for v in plan["size"]) else scale
+    spec, scenes = await asyncio.to_thread(compile_scenes, home, plan, scale=draw_scale, crf=23 if draft else 16)
     timings["draw_scenes"] = round(time.monotonic() - started, 1)
     step = time.monotonic()
     progress.report("building the timeline")
@@ -187,25 +221,31 @@ async def build(project: Path, args: dict[str, Any], export: Callable[[dict[str,
     synced = await asyncio.to_thread(sync_timeline, home, spec)
     timings["timeline"] = round(time.monotonic() - step, 1)
     out: dict[str, Any] = {"revision": synced["revision"], "duration_sec": synced["duration_sec"],
-                           "timeline": {k: synced[k] for k in ("added", "removed", "replaced", "unchanged", "tracks")},
+                           "timeline": {k: synced[k] for k in ("added", "removed", "replaced", "renamed", "audio_updated", "unchanged", "tracks")},
                            "size": scenes["size"], "fps": scenes["fps"], "warnings": synced["warnings"] + scenes["notes"]}
     if scenes["total_frames"]:
         out["scenes"] = {"count": len(scenes["scenes"]), "drawn_frames": scenes["drawn_frames"],
                          "reused_frames": scenes["total_frames"] - scenes["drawn_frames"], "starts": scenes["scenes"][:60]}
     if args.get("render", True):
         step = time.monotonic()
-        width, height = (round(v * scale) for v in scenes["size"])
+        width, height = (max(16, 2 * round(v * scale / 2)) for v in scenes["size"])
+        out["size"] = [width, height]
         fps = Fraction(scenes["fps"]).limit_denominator(1001)
+        out["fps"] = float(fps)
         params = {"scale": f"{width}x{height}", "frame_rate_num": fps.numerator, "frame_rate_den": fps.denominator}
+        options = {"mode": "final", "params": params, "expected_revision": synced["revision"],
+                   "output_path": str(plan["output"]) if plan["output"] else None}
         if home is project:
-            done = await export({"mode": "final", "params": params, "output_path": str(plan["output"]) if plan["output"] else None})
+            done = await export(options)
         else:
             from open_edit.kernel.job_worker import run_render
 
             home_job = f"draft-{os.getpid()}"
-            done = await run_render(home, home_job, {"mode": "final", "params": params, "output_path": str(plan["output"]) if plan["output"] else None})
-            with contextlib.suppress(OSError):
-                (home / ".open_edit" / "jobs" / f"{home_job}.json").unlink()
+            try:
+                done = await run_render(home, home_job, options, output_project=project)
+            finally:
+                with contextlib.suppress(OSError):
+                    (home / ".open_edit" / "jobs" / f"{home_job}.json").unlink()
         timings["export"] = round(time.monotonic() - step, 1)
         result = done["result"]
         final = plan["output"] or Path(result["output_path"])

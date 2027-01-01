@@ -24,8 +24,9 @@ from open_edit.ir.types import (
     AddClipOp,
     AddEffectOp,
     Asset,
-    ReplaceClipSourceOp,
     RemoveClipOp,
+    RemoveEffectOp,
+    ReplaceClipSourceOp,
     SetAudioGainOp,
     SetClipPropertiesOp,
     SetTrackPropertiesOp,
@@ -41,6 +42,7 @@ MEDIA = {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".mp3", ".wav", ".aac", ".flac
 AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac")
 SPEC_KEYS = {"picture", "voice", "music", "sounds", "sound_dir", "base_dir", "output", "fps", "size"}
 ITEM_KEYS = {"file", "at", "in", "out", "gain_db", "fade_in", "fade_out", "label"}
+AUDIO_KEYS = ("gain_db", "fade_in", "fade_out")
 _EPS = 5e-4
 MAX_OPS = 20000
 
@@ -75,6 +77,9 @@ def load_spec(spec: dict[str, Any] | None, spec_path: str | None, project_path: 
     if unknown:
         raise SpecError([{"where": key, "error": f"unknown key; use {', '.join(sorted(SPEC_KEYS))}"
                           + _close(key, SPEC_KEYS)} for key in unknown])
+    for key in ("base_dir", "sound_dir", "output"):
+        if spec.get(key) is not None and not isinstance(spec[key], str):
+            raise SpecError([{"where": key, "error": "must be a path string"}])
     if spec.get("base_dir"):
         folder = Path(spec["base_dir"]).expanduser()
         base = folder if folder.is_absolute() else base / folder
@@ -89,7 +94,7 @@ def _close(word: str, options) -> str:
 def _number(item: dict, key: str, default: float | None, where: str, problems: list) -> float | None:
     value = item.get(key, default)
     if value is None:
-        return None
+        return default
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         problems.append({"where": f"{where}.{key}", "error": f"must be a number, got {value!r}"})
         return default
@@ -127,11 +132,15 @@ def _items(raw: Any, role: str, problems: list) -> list[dict[str, Any]]:
             problems.append({"where": where, "error": "file is missing"})
             continue
         item = {"where": where, "file": row["file"], "label": str(row.get("label") or "")[:256]}
+        item["audio_keys"] = tuple(k for k in AUDIO_KEYS if row.get(k) is not None)
         item["at"] = _number(row, "at", None if role == "picture" else 0.0, where, problems)
         for key, default in (("in", 0.0), ("out", None), ("gain_db", 0.0), ("fade_in", 0.0), ("fade_out", 0.0)):
             item[key] = _number(row, key, default, where, problems)
         if (item["at"] or 0) < 0 or (item["in"] or 0) < 0:
             problems.append({"where": where, "error": "times cannot be negative"})
+        for key in ("fade_in", "fade_out"):
+            if item[key] < 0:
+                problems.append({"where": f"{where}.{key}", "error": "a fade cannot be negative"})
         out.append(item)
     return out
 
@@ -241,9 +250,40 @@ def plan_changes(timeline: Timeline, wanted: dict[str, list[dict[str, Any]]]) ->
     """Compare the timeline with what is wanted. Returns the edits and a short summary."""
     ops: list[Any] = []
     made = {"author": "ai"}
-    counts = {"added": 0, "removed": 0, "replaced": 0, "unchanged": 0}
+    counts = {"added": 0, "removed": 0, "replaced": 0, "renamed": 0, "audio_updated": 0, "unchanged": 0}
     current = {t.track_id: t for t in timeline.tracks if t.track_id.startswith("auto-")}
     keep: set[str] = set()
+
+    def add_audio(clip_id: str, item: dict[str, Any], keys: tuple[str, ...]) -> None:
+        if "gain_db" in keys and abs(item["gain_db"]) > 0.005:
+            ops.append(SetAudioGainOp(clip_id=clip_id, gain_db=item["gain_db"], **made))
+        for key, effect in (("fade_in", "audio_fade_in"), ("fade_out", "audio_fade_out")):
+            if key in keys and item[key] > 0:
+                ops.append(AddEffectOp(target_kind="clip", target_id=clip_id, effect_type=effect,
+                                       params={"duration": item[key]}, **made))
+
+    def retain(clip, item: dict[str, Any], *, replaced: bool = False) -> None:
+        keep.add(clip.clip_id)
+        item["done"] = True
+        before = len(ops)
+        if item["label"] and item["label"] != clip.label:
+            ops.append(SetClipPropertiesOp(clip_id=clip.clip_id, label=item["label"], **made))
+            counts["renamed"] += 1
+        # A picture can carry its own sound. Only touch the controls that
+        # were explicitly requested, keeping manual effects and clip IDs.
+        if item["audio_keys"]:
+            have = dict(zip(AUDIO_KEYS, _state(clip), strict=True))
+            change = tuple(k for k in item["audio_keys"] if have[k] != round(item[k], 2 if k == "gain_db" else 3))
+            if change:
+                controls = {"volume": "gain_db", "gain": "gain_db", "audio_fade_in": "fade_in", "audio_fade_out": "fade_out"}
+                for index in reversed(range(len(clip.effects))):
+                    effect = clip.effects[index]
+                    if effect.enabled and controls.get(effect.effect_type) in change:
+                        ops.append(RemoveEffectOp(clip_id=clip.clip_id, effect_index=index, **made))
+                add_audio(clip.clip_id, item, change)
+                counts["audio_updated"] += 1
+        if not replaced and len(ops) == before:
+            counts["unchanged"] += 1
 
     # Picture: one track, clips in order. A new version of the same shot keeps its clip and effects.
     now = [c for t in current.values() if t.kind == "video" for c in t.clips]
@@ -252,18 +292,16 @@ def plan_changes(timeline: Timeline, wanted: dict[str, list[dict[str, Any]]]) ->
                       and _same(c.position_sec, item["at"]) and _same(c.in_point_sec, item["in"])
                       and _same(c.out_point_sec, item["out"])), None)
         if exact:
-            keep.add(exact.clip_id)
-            counts["unchanged"] += 1
-            item["done"] = True
+            retain(exact, item)
     for item in wanted["picture"]:
         if item.get("done"):
             continue
         slot = next((c for c in now if c.clip_id not in keep and _same(c.position_sec, item["at"])
                      and _same(c.in_point_sec, item["in"]) and _same(c.out_point_sec, item["out"])), None)
         if slot:
-            keep.add(slot.clip_id)
             counts["replaced"] += 1
             ops.append(ReplaceClipSourceOp(clip_id=slot.clip_id, new_asset_hash=item["asset"].asset_hash, **made))
+            retain(slot, item, replaced=True)
         else:
             item["add"] = "auto-picture"
 
@@ -276,9 +314,7 @@ def plan_changes(timeline: Timeline, wanted: dict[str, list[dict[str, Any]]]) ->
                           and _same(c.position_sec, item["at"]) and _same(c.in_point_sec, item["in"])
                           and _same(c.out_point_sec, item["out"]) and _state(c) == want), None)
             if match:
-                keep.add(match.clip_id)
-                counts["unchanged"] += 1
-                item["done"] = True
+                retain(match, item)
                 lanes.setdefault(match.track_id, []).append((item["at"], item["at"] + item["out"] - item["in"]))
         for item in sorted((i for i in wanted[role] if not i.get("done")), key=lambda i: i["at"]):
             start, end = item["at"], item["at"] + item["out"] - item["in"]
@@ -308,13 +344,7 @@ def plan_changes(timeline: Timeline, wanted: dict[str, list[dict[str, Any]]]) ->
                 title = "Picture" if role == "picture" else f"{ROLES[role]} {track.rsplit('-', 1)[1]}"
                 ops.append(SetTrackPropertiesOp(track_id=track, track_kind=kind, label=title, **made))
             ops.append(SetClipPropertiesOp(clip_id=clip_id, label=item["label"] or item["path"].name, **made))
-            if role != "picture":
-                if abs(item["gain_db"]) > 0.005:
-                    ops.append(SetAudioGainOp(clip_id=clip_id, gain_db=item["gain_db"], **made))
-                for key, effect in (("fade_in", "audio_fade_in"), ("fade_out", "audio_fade_out")):
-                    if item[key] > 0:
-                        ops.append(AddEffectOp(target_kind="clip", target_id=clip_id, effect_type=effect,
-                                               params={"duration": item[key]}, **made))
+            add_audio(clip_id, item, AUDIO_KEYS)
     return ops, counts
 
 
@@ -396,6 +426,10 @@ def sync_timeline(project_path: str | Path, spec: dict[str, Any] | None = None, 
         warnings.append(f"Clips on other tracks were left as they are: {', '.join(others[:6])}")
     if ops and not dry_run:
         label = f"Build timeline: {counts['added']} added, {counts['replaced']} replaced, {counts['removed']} removed"
+        if counts["renamed"]:
+            label += f", {counts['renamed']} renamed"
+        if counts["audio_updated"]:
+            label += f", {counts['audio_updated']} audio changes"
         receipt = commit_studio(root, expected_revision=revision, changes=[],
                                 ops=[op.model_dump(mode="json", exclude={"author"}) for op in ops],
                                 author="ai", label=label, _max_ops=MAX_OPS)

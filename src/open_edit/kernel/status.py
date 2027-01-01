@@ -8,7 +8,6 @@ from typing import Any
 
 from open_edit.kernel import jobs, progress
 
-
 SHORT = 25
 
 
@@ -75,15 +74,21 @@ def status(project_path: str | Path) -> dict[str, Any]:
         out["running"] = working
     last = DEFAULT_RENDER_JOB_SERVICE.latest_succeeded(project, "final")
     current = False
+    history = jobs.recent(project, 50)
+    owner = next((j for j in history if last and j.get("render_job_id") == last.job_id), None)
+    if owner and owner["status"] != "succeeded":
+        # A successful internal render is not a delivered export.
+        last = None
     if last is not None and last.output_path:
-        exists = Path(last.output_path).is_file()
+        delivered = (owner or {}).get("result", {}).get("output") or last.output_path
+        exists = Path(delivered).is_file()
         current = exists and last.edit_graph_hash == graph_hash
-        made = next((j for j in jobs.recent(project, 20) if j.get("render_job_id") == last.job_id and j["status"] == "succeeded"), None)
         out["last_export"] = {
-            "file": (made or {}).get("result", {}).get("output") or last.output_path, "job_id": last.job_id, "up_to_date": current,
+            "file": delivered, "job_id": owner["job_id"] if owner else last.job_id, "up_to_date": current,
+            "check_passed": (last.qc_report or {}).get("passed"),
             "minutes_ago": round((time.time() - last.updated_at) / 60, 1),
             "problems": (last.qc_report or {}).get("problems", []), **({} if exists else {"file_missing": True})}
-    recent = [j for j in jobs.recent(project, 3) if j["status"] == "failed" and time.time() - j["updated"] < 3600]
+    recent = [j for j in history[:3] if j["status"] == "failed" and time.time() - j["updated"] < 3600]
     if recent and (last is None or recent[0]["updated"] > last.updated_at):
         out["last_failure"] = {"job_id": recent[0]["job_id"], "error": recent[0].get("error"), "problems": recent[0].get("problems", [])}
     if working:
@@ -92,12 +97,18 @@ def status(project_path: str | Path) -> dict[str, Any]:
         out["next"] = "Some media files are gone. Run make_video again with the original files, or replace those clips."
     elif not timeline.duration_sec:
         out["next"] = "The timeline is empty. Describe the video to make_video."
-    elif last is None:
+    elif "last_failure" in out:
+        out["next"] = "The last job failed. Check last_failure before retrying."
+    elif "last_export" not in out:
         out["next"] = "Nothing is exported yet. Check it with look, then make_video or trigger_render(mode='final')."
+    elif out["last_export"].get("file_missing"):
+        out["next"] = "The exported file is missing. Export again to restore it."
     elif not current:
         out["next"] = "The timeline changed after the last export. Export again when you are happy with it."
     elif out["last_export"]["problems"]:
         out["next"] = "The last export has problems; each one says where it is and how to fix it."
+    elif out["last_export"]["check_passed"] is not True:
+        out["next"] = "The export matches the timeline. Review the file before sharing it."
     else:
         out["next"] = "The last export is up to date and passed its check."
     return out

@@ -348,11 +348,12 @@ async def test_skills_default_override_and_read_only(tmp_path, monkeypatch):
 async def test_agent_pixels_boundaries_and_clip(tmp_path):
     import base64
     import io
-    import os
-    import sys
+
     from PIL import Image, ImageChops
 
-    exe = Path(os.getenv("ORCA_MONITOR_EXE") or Path(sys.prefix).parent / "OrcaEditor.exe")
+    from open_edit.render.monitor_review import monitor_executable
+
+    exe = monitor_executable()
     if not exe.is_file():
         pytest.skip("Build native release and set ORCA_MONITOR_EXE")
     s, root, clip = await project(tmp_path)
@@ -520,8 +521,8 @@ async def test_external_original_move_change_and_collect(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_motion_voice_threads(tmp_path):
     from open_edit.kernel.review_threads import attachment
-    from open_edit.mcp.scoped import Profile
     from open_edit.mcp.connection import context
+    from open_edit.mcp.scoped import Profile
 
     s, root, clip = await project(tmp_path)
     wav = tmp_path / "comment.wav"
@@ -604,10 +605,11 @@ async def test_motion_voice_threads(tmp_path):
 @pytest.mark.asyncio
 async def test_chat_adapter_uses_scoped_host_and_revokes(tmp_path, monkeypatch):
     import tomllib
+
     from open_edit.mcp import chat_host, connection
-    from open_edit.mcp.server import parse_args
     from open_edit.mcp.config import host_config
     from open_edit.mcp.scoped import Profile
+    from open_edit.mcp.server import parse_args
 
     s = Session()
     await s.request(dict(action="new", path=tmp_path / "chat"))
@@ -636,6 +638,7 @@ async def test_chat_adapter_uses_scoped_host_and_revokes(tmp_path, monkeypatch):
 async def test_review_range_fallback_and_revision(tmp_path, monkeypatch):
     import asyncio
     import base64
+
     from open_edit.render import monitor_review
     from open_edit.render.range_review import artifacts, parameters
     from open_edit.storage.edit_graph import GraphRevisionConflict
@@ -724,13 +727,13 @@ async def test_two_writers_can_retry_without_duplicate(tmp_path):
 
 @pytest.mark.asyncio
 async def test_mixed_audio_cut_preview_and_cancel(tmp_path):
+    import base64
+
     from open_edit.mcp import connection
     from open_edit.mcp.scoped import Profile
-    import base64
-    import os
-    import sys
+    from open_edit.render.monitor_review import monitor_executable
 
-    exe = Path(os.getenv("ORCA_MONITOR_EXE") or Path(sys.prefix).parent / "OrcaEditor.exe")
+    exe = monitor_executable()
     if not exe.is_file():
         pytest.skip("Build native release and set ORCA_MONITOR_EXE")
     s, root, clip = await project(tmp_path)
@@ -785,10 +788,10 @@ async def test_mixed_audio_cut_preview_and_cancel(tmp_path):
 @pytest.mark.asyncio
 async def test_stdio_mcp_preview_clip_with_audio(tmp_path):
     import base64
-    import os
-    import sys
 
-    exe = Path(os.getenv("ORCA_MONITOR_EXE") or Path(sys.prefix).parent / "OrcaEditor.exe")
+    from open_edit.render.monitor_review import monitor_executable
+
+    exe = monitor_executable()
     if not exe.is_file():
         pytest.skip("Build native release and set ORCA_MONITOR_EXE")
     s, root, _ = await project(tmp_path)

@@ -12,7 +12,7 @@ from typing import Any
 from open_edit.kernel import jobs
 
 
-async def run_render(project: Path, job_id: str, args: dict[str, Any]) -> dict[str, Any]:
+async def run_render(project: Path, job_id: str, args: dict[str, Any], *, output_project: Path | None = None) -> dict[str, Any]:
     """Export through the normal render service and return its finished job as a dict."""
     from open_edit.kernel.render_jobs import DEFAULT_RENDER_JOB_SERVICE as service
     from open_edit.kernel.render_jobs import public_job
@@ -30,7 +30,8 @@ async def run_render(project: Path, job_id: str, args: dict[str, Any]) -> dict[s
     if args.get("output_path"):
         from open_edit.kernel.make_video import publish
 
-        await asyncio.to_thread(publish, Path(job.result["output_path"]), Path(args["output_path"]))
+        await asyncio.to_thread(publish, Path(job.result["output_path"]), Path(args["output_path"]),
+                                project=output_project or project)
     return {**public_job(job, include_details=False), "result": job.result}
 
 

@@ -417,6 +417,7 @@ def render_project(
     encoder_backend: str | None = None,
     emission_profile: EmissionProfile | None = None,
     timeline_override: Timeline | None = None,
+    expected_revision: int | None = None,
 ) -> RenderResult:
     """Render a project to an MP4.
 
@@ -440,7 +441,12 @@ def render_project(
     recorder = StageRecorder()
     project_path = project_dir / ".open_edit" / "edit_graph.db"
     store = EditGraphStore(project_path)
-    ops = store.load_all()
+    # A queued worker may start after another edit. Check the revision in
+    # the same SQLite snapshot as the operations that we will actually use.
+    revision, ops = store.read_snapshot()
+    if expected_revision is not None and revision != expected_revision:
+        return RenderResult(ok=False, mode=mode, profile=profile.model_dump(),
+                            error=f"Stale graph revision: expected {expected_revision}, current {revision}")
     applied_ops = [op for op in ops if op.status == "applied"]
     if not applied_ops:
         recorder.skip("derive_timeline", reason="empty_edit_graph")
